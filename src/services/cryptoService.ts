@@ -79,6 +79,28 @@ export async function deriveAesKey(
   });
 }
 
+export function deriveAesKeySync(
+  passphrase: string,
+  saltBytes: Uint8Array,
+  iterations = VAULT_PBKDF2_ITERATIONS
+): Uint8Array {
+  return pbkdf2(sha256, passphrase, saltBytes, {
+    c: iterations,
+    dkLen: 32,
+  });
+}
+
+export function deriveAesKeySync(
+  passphrase: string,
+  saltBytes: Uint8Array,
+  iterations = VAULT_PBKDF2_ITERATIONS
+): Uint8Array {
+  return pbkdf2(sha256, passphrase, saltBytes, {
+    c: iterations,
+    dkLen: 32,
+  });
+}
+
 export function encryptTextWithKey(
   plaintext: string,
   key: Uint8Array,

@@ -135,6 +135,46 @@ export async function idbSet<T>(key: string, value: T): Promise<void> {
   });
 }
 
+export async function idbSetMany(entries: Array<[string, unknown]>): Promise<void> {
+  if (entries.length === 0) return;
+  const db = await openDatabase();
+  void requestPersistentStorage();
+  return new Promise<void>((resolve, reject) => {
+    try {
+      const tx = db.transaction(IDB_STORE_NAME, 'readwrite');
+      const store = tx.objectStore(IDB_STORE_NAME);
+      for (const [key, value] of entries) {
+        store.put(value, key);
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error || new Error('IndexedDB batch write failed.'));
+      tx.onabort = () => reject(tx.error || new Error('IndexedDB batch write aborted.'));
+    } catch (err) {
+      reject(err);
+    }
+  });
+}
+
+export async function idbSetMany(entries: Array<[string, unknown]>): Promise<void> {
+  if (entries.length === 0) return;
+  const db = await openDatabase();
+  void requestPersistentStorage();
+  return new Promise<void>((resolve, reject) => {
+    try {
+      const tx = db.transaction(IDB_STORE_NAME, 'readwrite');
+      const store = tx.objectStore(IDB_STORE_NAME);
+      for (const [key, value] of entries) {
+        store.put(value, key);
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error || new Error('IndexedDB batch write failed.'));
+      tx.onabort = () => reject(tx.error || new Error('IndexedDB batch write aborted.'));
+    } catch (err) {
+      reject(err);
+    }
+  });
+}
+
 export async function idbDelete(key: string): Promise<void> {
   const db = await openDatabase();
   return new Promise<void>((resolve, reject) => {

@@ -375,7 +375,8 @@ export async function pullLanWorkspace(
 export async function pushLanWorkspace(
   workspace: SharedLanWorkspace,
   token: string,
-  expectedVersion?: number
+  expectedVersion?: number,
+  options?: { keepalive?: boolean }
 ): Promise<{ version: number }> {
   const resolvedExpectedVersion =
     typeof expectedVersion === 'number' && Number.isInteger(expectedVersion) && expectedVersion >= 1
@@ -404,13 +405,16 @@ export async function pushLanWorkspace(
     workspace,
     expectedVersion: resolvedExpectedVersion,
   };
+  const bodyStr = JSON.stringify(bodyObj);
+  const useKeepalive = Boolean(options?.keepalive && bodyStr.length <= 60_000);
   const res = await fetch('/api/lan/workspace', {
     method: 'PUT',
     headers: {
       'Content-Type': 'application/json',
       Authorization: `Bearer ${token}`,
     },
-    body: JSON.stringify(bodyObj),
+    body: bodyStr,
+    ...(useKeepalive ? { keepalive: true } : {}),
   });
   if (res.status === 409) {
     const conflictData = (await res.json().catch(() => ({}))) as {

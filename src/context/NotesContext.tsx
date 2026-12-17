@@ -11,6 +11,7 @@ import {
   AppSettings,
   ChecklistItem,
   DeleteNotebookAction,
+  DeletionTombstones,
   FilterState,
   NavSection,
   Note,
@@ -45,6 +46,7 @@ import {
   loadPlainMindMapPrefs,
   loadSettings,
   MindMapPrefs,
+  normalizeTombstones,
   purgeOldTrashFromState,
   rehydrateHistoryAttachments,
   rehydrateHistoryBlocks,
@@ -54,11 +56,13 @@ import {
   savePlainMindMapPrefs,
   saveSettings,
   sealPrivateNotesInState,
+  sealPrivateNotesInStateSync,
   sealPrivateNotesInStateWithKey,
   setPlainOptOut,
   sortNotesList,
   StorageWriteResult,
   unsealPrivateNotesInState,
+  withRecordedTombstones,
 } from '../services/notesRepository';
 import {
   clearAttachmentMemoryCache,
@@ -106,6 +110,126 @@ import {
 import { pickNextNotebookColor } from '../constants/theme';
 
 export type VaultMode = 'checking' | 'setup' | 'locked' | 'unlocked';
+
+const LAN_CLIENT_RECOVERY_STORAGE_KEY = 'ls_lan_client_recovery_v1';
+const MAX_LAN_RECOVERY_CHARS = 2_500_000;
+
+function buildSafeLanRecoveryState(
+  rawSnap: DatabaseState,
+  cachedSeal: { key: Uint8Array; saltBase64: string; iterations: number } | null,
+  pinToSeal: string | null
+): DatabaseState {
+  if (cachedSeal) {
+    return sealPrivateNotesInStateWithKey(
+      rawSnap,
+      cachedSeal.key,
+      cachedSeal.saltBase64,
+      cachedSeal.iterations
+    );
+  }
+  if (pinToSeal) {
+    return sealPrivateNotesInStateSync(rawSnap, pinToSeal);
+  }
+  const keptNotes = rawSnap.notes.filter((n) => !n.isPrivate || isNoteAlreadySealed(n));
+  const privateUnsealedIds = new Set(
+    rawSnap.notes
+      .filter((n) => n.isPrivate && !isNoteAlreadySealed(n))
+      .map((n) => n.id)
+  );
+  return {
+    ...rawSnap,
+    notes: keptNotes,
+    history: rawSnap.history.filter((h) => !privateUnsealedIds.has(h.noteId)),
+  };
+}
+
+function saveLanClientRecoveryEncrypted(
+  state: DatabaseState,
+  baseNotes: Map<number, Note>,
+  keyObj: { key: Uint8Array; saltBase64: string } | null
+): void {
+  if (!keyObj) return;
+  try {
+    const serializedPayload = JSON.stringify({
+      savedAt: Date.now(),
+      state,
+      baseNotes: Array.from(baseNotes.entries()),
+    });
+    if (serializedPayload.length > MAX_LAN_RECOVERY_CHARS) return;
+    const envelope = encryptE2eeWorkspaceWithKey(
+      serializedPayload,
+      keyObj.key,
+      keyObj.saltBase64
+    );
+    const wrapped = JSON.stringify(envelope);
+    if (wrapped.length > MAX_LAN_RECOVERY_CHARS) return;
+    try {
+      sessionStorage.setItem(LAN_CLIENT_RECOVERY_STORAGE_KEY, wrapped);
+    } catch {
+      // Ignore sessionStorage failures
+    }
+    try {
+      localStorage.setItem(LAN_CLIENT_RECOVERY_STORAGE_KEY, wrapped);
+    } catch {
+      // Ignore localStorage quota failures
+    }
+  } catch {
+    // Ignore serialization/encryption errors cleanly
+  }
+}
+
+function clearLanClientRecoveryStorage(): void {
+  try {
+    sessionStorage.removeItem(LAN_CLIENT_RECOVERY_STORAGE_KEY);
+  } catch {
+    // Ignore
+  }
+  try {
+    localStorage.removeItem(LAN_CLIENT_RECOVERY_STORAGE_KEY);
+  } catch {
+    // Ignore
+  }
+}
+
+async function loadLanClientRecoveryEncrypted(passphrase: string): Promise<{
+  state: DatabaseState;
+  baseNotes: Map<number, Note>;
+} | null> {
+  if (!passphrase) return null;
+  let raw: string | null = null;
+  try {
+    raw =
+      sessionStorage.getItem(LAN_CLIENT_RECOVERY_STORAGE_KEY) ||
+      localStorage.getItem(LAN_CLIENT_RECOVERY_STORAGE_KEY);
+  } catch {
+    raw = null;
+  }
+  if (!raw) return null;
+  try {
+    const parsedEnv = JSON.parse(raw) as unknown;
+    if (!isE2eeWorkspaceEnvelope(parsedEnv)) return null;
+    const decrypted = await decryptWithPassphrase(parsedEnv, passphrase);
+    decrypted.key.fill(0);
+    const parsed = JSON.parse(decrypted.plaintext) as {
+      state?: DatabaseState;
+      baseNotes?: Array<[number, Note]>;
+    };
+    if (!parsed || !parsed.state || !Array.isArray(parsed.state.notes)) {
+      return null;
+    }
+    const baseNotes = new Map<number, Note>();
+    if (Array.isArray(parsed.baseNotes)) {
+      for (const entry of parsed.baseNotes) {
+        if (Array.isArray(entry) && typeof entry[0] === 'number' && entry[1]) {
+          baseNotes.set(entry[0], entry[1]);
+        }
+      }
+    }
+    return { state: parsed.state, baseNotes };
+  } catch {
+    return null;
+  }
+}
 
 export class PrivateSafeUnlockRequiredError extends Error {
   readonly requiredPasscodeHash?: string;
@@ -253,16 +377,62 @@ function mergeTwoNotes(
   };
 }
 
+function mergeTombstoneRecords(
+  remoteTombstones?: DeletionTombstones,
+  localTombstones?: DeletionTombstones
+): DeletionTombstones | undefined {
+  const remoteNorm = normalizeTombstones(remoteTombstones);
+  const localNorm = normalizeTombstones(localTombstones);
+  if (!remoteNorm && !localNorm) return undefined;
+  const mergeMaps = (
+    a?: Record<string, number>,
+    b?: Record<string, number>
+  ): Record<string, number> => {
+    const out: Record<string, number> = { ...(a || {}) };
+    if (b) {
+      for (const [k, v] of Object.entries(b)) {
+        out[k] = Math.max(out[k] || 0, v);
+      }
+    }
+    return out;
+  };
+  return normalizeTombstones({
+    notes: mergeMaps(remoteNorm?.notes, localNorm?.notes),
+    notebooks: mergeMaps(remoteNorm?.notebooks, localNorm?.notebooks),
+    tags: mergeMaps(remoteNorm?.tags, localNorm?.tags),
+  });
+}
+
 function mergeDatabaseStates(
   remote: DatabaseState,
   local: DatabaseState,
   preferRemotePasscode = false,
   baseNotesById?: Map<number, Note>
 ): DatabaseState {
+  const mergedTombstones = mergeTombstoneRecords(remote.tombstones, local.tombstones);
+  const deletedNoteIds = new Set<number>(
+    Object.keys(mergedTombstones?.notes || {})
+      .map((k) => Number(k))
+      .filter((n) => Number.isFinite(n) && n > 0)
+  );
+  const deletedNotebookIds = new Set<number>(
+    Object.keys(mergedTombstones?.notebooks || {})
+      .map((k) => Number(k))
+      .filter((n) => Number.isFinite(n) && n > 0)
+  );
+  const deletedTagTimestamps: Record<string, number> = {
+    ...(mergedTombstones?.tags || {}),
+  };
+
   const noteById = new Map<number, Note>();
   const conflictBackupNotes: Note[] = [];
-  remote.notes.forEach((n) => noteById.set(n.id, n));
+  remote.notes.forEach((n) => {
+    if (!deletedNoteIds.has(n.id)) {
+      noteById.set(n.id, n);
+    }
+  });
   local.notes.forEach((localNote) => {
+    if (deletedNoteIds.has(localNote.id)) return;
     const remoteNote = noteById.get(localNote.id);
     if (!remoteNote) {
       noteById.set(localNote.id, localNote);
@@ -278,14 +448,63 @@ function mergeDatabaseStates(
       conflictBackupNotes.push(losingConflictCopy);
     }
   });
-  const mergedNotes = Array.from(noteById.values()).sort(
-    (a, b) => b.updatedTimestamp - a.updatedTimestamp
-  );
+  const tagByName = new Map<string, Tag>();
+  const acceptTag = (t: Tag) => {
+    const key = t.name.toLowerCase();
+    const deletedAt = deletedTagTimestamps[key];
+    if (deletedAt !== undefined) {
+      if ((t.createdTimestamp || 0) <= deletedAt) {
+        return;
+      }
+      delete deletedTagTimestamps[key];
+    }
+    const existing = tagByName.get(key);
+    if (!existing || (t.createdTimestamp || 0) > (existing.createdTimestamp || 0)) {
+      tagByName.set(key, t);
+    }
+  };
+  remote.tags.forEach(acceptTag);
+  local.tags.forEach(acceptTag);
+  const mergedTags = Array.from(tagByName.values());
+
+  const hasDeletedTags = Object.keys(deletedTagTimestamps).length > 0;
+  const mergedNotes = Array.from(noteById.values())
+    .map((n) => {
+      if (isNoteAlreadySealed(n)) return n;
+      let next = n;
+      if (next.notebookId !== null && deletedNotebookIds.has(next.notebookId)) {
+        next = {
+          ...next,
+          notebookId: null,
+          notebookName: 'Uncategorized',
+          colorHex: '#FFFFFF',
+        };
+      }
+      if (hasDeletedTags && next.tagsCsv.trim()) {
+        const parts = next.tagsCsv
+          .split(',')
+          .map((t) => t.trim())
+          .filter(Boolean);
+        const kept = parts.filter((t) => {
+          const deletedAt = deletedTagTimestamps[t.toLowerCase()];
+          return deletedAt === undefined || (next.updatedTimestamp || 0) > deletedAt;
+        });
+        if (kept.length !== parts.length) {
+          next = { ...next, tagsCsv: kept.join(', ') };
+        }
+      }
+      return next;
+    })
+    .sort((a, b) => b.updatedTimestamp - a.updatedTimestamp);
 
   const notebookById = new Map<number, Notebook>();
-  remote.notebooks.forEach((nb) => notebookById.set(nb.id, nb));
+  remote.notebooks.forEach((nb) => {
+    if (!deletedNotebookIds.has(nb.id)) {
+      notebookById.set(nb.id, nb);
+    }
+  });
   local.notebooks.forEach((nb) => {
-    if (!notebookById.has(nb.id)) {
+    if (!deletedNotebookIds.has(nb.id) && !notebookById.has(nb.id)) {
       notebookById.set(nb.id, nb);
     }
   });
@@ -293,20 +512,14 @@ function mergeDatabaseStates(
     a.orderIndex !== b.orderIndex ? a.orderIndex - b.orderIndex : a.id - b.id
   );
 
-  const tagByName = new Map<string, Tag>();
-  remote.tags.forEach((t) => tagByName.set(t.name.toLowerCase(), t));
-  local.tags.forEach((t) => {
-    const key = t.name.toLowerCase();
-    if (!tagByName.has(key)) {
-      tagByName.set(key, t);
+  const historyById = new Map<number, NoteHistory>();
+  remote.history.forEach((h) => {
+    if (!deletedNoteIds.has(h.noteId)) {
+      historyById.set(h.id, h);
     }
   });
-  const mergedTags = Array.from(tagByName.values());
-
-  const historyById = new Map<number, NoteHistory>();
-  remote.history.forEach((h) => historyById.set(h.id, h));
   local.history.forEach((h) => {
-    if (!historyById.has(h.id)) {
+    if (!deletedNoteIds.has(h.noteId) && !historyById.has(h.id)) {
       historyById.set(h.id, h);
     }
   });
@@ -334,6 +547,12 @@ function mergeDatabaseStates(
     }
   }
 
+  const finalTombstones = normalizeTombstones({
+    notes: mergedTombstones?.notes || {},
+    notebooks: mergedTombstones?.notebooks || {},
+    tags: deletedTagTimestamps,
+  });
+
   let combined: DatabaseState = hydrateDatabaseState({
     notes: mergedNotes,
     notebooks: mergedNotebooks,
@@ -342,6 +561,7 @@ function mergeDatabaseStates(
     nextId: Math.max(remote.nextId || 1, local.nextId || 1),
     ...(resolvedPasscode ? { privateSafePasscode: resolvedPasscode } : {}),
     ...(mergedPendingOps ? { pendingNotebookOps: mergedPendingOps } : {}),
+    ...(finalTombstones ? { tombstones: finalTombstones } : {}),
   });
 
   for (const conflictNote of conflictBackupNotes) {
@@ -781,65 +1001,41 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
     const pinToSeal = privatePinRef.current;
     const cachedSeal = privateSealKeyRef.current;
 
-    if (!pinToSeal || cachedSeal) {
-      const stateToPersist =
-        pinToSeal && cachedSeal
-          ? sealPrivateNotesInStateWithKey(
-              snapshot,
-              cachedSeal.key,
-              cachedSeal.saltBase64,
-              cachedSeal.iterations
-            )
-          : snapshot;
-      if (vaultEncryptedRef.current) {
-        const activeKey = vaultKeyRef.current;
-        if (activeKey) {
-          const extras = {
-            vaultSettings: settingsRef.current,
-            mindMapPrefs: mindMapPrefsRef.current,
-          };
-          flushEncryptedVaultWithKeySync(
-            stateToPersist,
-            activeKey.key,
-            activeKey.saltBase64,
-            extras
-          );
-          void saveEncryptedVaultWithKeyAsync(
-            stateToPersist,
-            activeKey.key,
-            activeKey.saltBase64,
-            extras
-          ).then(reportStorageWriteResult);
-        }
-        return;
+    const stateToPersist = pinToSeal
+      ? cachedSeal
+        ? sealPrivateNotesInStateWithKey(
+            snapshot,
+            cachedSeal.key,
+            cachedSeal.saltBase64,
+            cachedSeal.iterations
+          )
+        : sealPrivateNotesInStateSync(snapshot, pinToSeal)
+      : snapshot;
+
+    if (vaultEncryptedRef.current) {
+      const activeKey = vaultKeyRef.current;
+      if (activeKey) {
+        const extras = {
+          vaultSettings: settingsRef.current,
+          mindMapPrefs: mindMapPrefsRef.current,
+        };
+        flushEncryptedVaultWithKeySync(
+          stateToPersist,
+          activeKey.key,
+          activeKey.saltBase64,
+          extras
+        );
+        void saveEncryptedVaultWithKeyAsync(
+          stateToPersist,
+          activeKey.key,
+          activeKey.saltBase64,
+          extras
+        ).then(reportStorageWriteResult);
       }
-      flushDatabaseStateSync(stateToPersist);
-      void saveDatabaseStateAsync(stateToPersist).then(reportStorageWriteResult);
       return;
     }
-
-    const persistTask = async () => {
-      const stateToPersist = await sealPrivateNotesInState(snapshot, pinToSeal);
-      if (vaultEncryptedRef.current) {
-        const activeKey = vaultKeyRef.current;
-        if (activeKey) {
-          const res = await saveEncryptedVaultWithKeyAsync(
-            stateToPersist,
-            activeKey.key,
-            activeKey.saltBase64,
-            {
-              vaultSettings: settingsRef.current,
-              mindMapPrefs: mindMapPrefsRef.current,
-            }
-          );
-          reportStorageWriteResult(res);
-        }
-        return;
-      }
-      const res = await saveDatabaseStateAsync(stateToPersist);
-      reportStorageWriteResult(res);
-    };
-    void persistTask();
+    flushDatabaseStateSync(stateToPersist);
+    void saveDatabaseStateAsync(stateToPersist).then(reportStorageWriteResult);
   }, [lanModeReady, storageBootstrapped, isLanClient, reportStorageWriteResult]);
 
   // Persist plaintext database state locally in IndexedDB ONLY on host when unlocked and unencrypted
@@ -998,6 +1194,16 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
 
   const performLockPrivateSafe = useCallback(
     (showToast: boolean) => {
+      // Flush any unsaved dirty draft in NoteEditorScreen BEFORE locking & wiping editor state
+      if (isPrivateSafeUnlockedRef.current) {
+        for (const h of preFlushHandlersRef.current) {
+          try {
+            h.fn();
+          } catch {
+            // Ignore pre-flush handler errors
+          }
+        }
+      }
       const pinToSeal = privatePinRef.current;
       const cachedSeal = privateSealKeyRef.current;
       privatePinRef.current = null;
@@ -1367,6 +1573,7 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
                 name: clean,
                 colorHex: '#FFB74D',
                 noteCount: 1,
+                createdTimestamp: now,
               });
             }
           });
@@ -1502,11 +1709,15 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
         emitToast('Unlock PrivateSafe before deleting private notes');
         return;
       }
-      const next = commitDb((prev) => ({
-        ...prev,
-        notes: prev.notes.filter((n) => n.id !== noteId),
-        history: prev.history.filter((h) => h.noteId !== noteId),
-      }));
+      const next = commitDb((prev) => {
+        const tombstones = withRecordedTombstones(prev.tombstones, { noteIds: [noteId] });
+        return {
+          ...prev,
+          notes: prev.notes.filter((n) => n.id !== noteId),
+          history: prev.history.filter((h) => h.noteId !== noteId),
+          ...(tombstones ? { tombstones } : {}),
+        };
+      });
       window.setTimeout(() => scheduleOrphanBlobCleanup(next), 250);
       emitToast('Note permanently deleted');
     },
@@ -1522,11 +1733,14 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
       return;
     }
     const next = commitDb((prev) => {
-      const trashedIds = new Set(prev.notes.filter((n) => n.isInTrash).map((n) => n.id));
+      const trashedIdList = prev.notes.filter((n) => n.isInTrash).map((n) => n.id);
+      const trashedIds = new Set(trashedIdList);
+      const tombstones = withRecordedTombstones(prev.tombstones, { noteIds: trashedIdList });
       return {
         ...prev,
         notes: prev.notes.filter((n) => !n.isInTrash),
         history: prev.history.filter((h) => !trashedIds.has(h.noteId)),
+        ...(tombstones ? { tombstones } : {}),
       };
     });
     window.setTimeout(() => scheduleOrphanBlobCleanup(next), 250);
@@ -1822,11 +2036,19 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
           name: trimmed,
           colorHex,
           noteCount: 0,
+          createdTimestamp: Date.now(),
         };
+        let nextTombstones = prev.tombstones;
+        if (nextTombstones?.tags?.[trimmed.toLowerCase()] !== undefined) {
+          const remainingTags = { ...nextTombstones.tags };
+          delete remainingTags[trimmed.toLowerCase()];
+          nextTombstones = normalizeTombstones({ ...nextTombstones, tags: remainingTags });
+        }
         return {
           ...prev,
           tags: [...prev.tags, newTag],
           nextId: prev.nextId + 1,
+          tombstones: nextTombstones,
         };
       });
       emitToast(`Tag '${trimmed}' created`);
@@ -1848,6 +2070,9 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
           ...deletedNames,
           ...prev.tags.filter((t) => idSet.has(t.id)).map((t) => t.name.toLowerCase()),
         ]);
+        const tombstones = withRecordedTombstones(prev.tombstones, {
+          tagNames: Array.from(namesToRemove),
+        });
         return {
           ...prev,
           tags: prev.tags.filter((t) => !idSet.has(t.id)),
@@ -1861,6 +2086,7 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
             if (kept.length === parts.length) return n;
             return { ...n, tagsCsv: kept.join(', ') };
           }),
+          ...(tombstones ? { tombstones } : {}),
         };
       });
       setFilterState((prev) =>
@@ -2415,6 +2641,7 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
             name: clean,
             colorHex,
             noteCount: 1,
+            createdTimestamp: now,
           });
         };
 
@@ -2555,6 +2782,7 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
                 name: clean,
                 colorHex: group.notebookColor,
                 noteCount: 1,
+                createdTimestamp: now,
               });
             }
           });
@@ -2978,11 +3206,27 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
           void decryptWorkspaceFromLan(parsed)
             .then((decrypted) => {
               if (!cancelled && decrypted) {
-                skipNextLanPushRef.current = true;
-                lastLanVersionRef.current = data.version;
-                syncPrivateSafePasscodeFromLan(decrypted);
+                const hasLocalPending =
+                  hasPendingLanChangesRef.current || lanSyncTimerRef.current !== null;
+                lastLanVersionRef.current = Math.max(lastLanVersionRef.current, data.version);
                 recordSyncedBaseline(decrypted.notes);
-                setDb(decrypted);
+                if (hasLocalPending) {
+                  const merged = mergeDatabaseStates(
+                    decrypted,
+                    dbRef.current,
+                    isLanClientRef.current,
+                    lastSyncedNotesByIdRef.current
+                  );
+                  syncPrivateSafePasscodeFromLan(merged);
+                  skipNextLanPushRef.current = false;
+                  hasPendingLanChangesRef.current = true;
+                  setHasPendingLanChanges(true);
+                  commitDb(merged);
+                } else {
+                  skipNextLanPushRef.current = true;
+                  syncPrivateSafePasscodeFromLan(decrypted);
+                  commitDb(decrypted);
+                }
                 setLanLastSyncedAt(Date.now());
               }
             })
@@ -3037,11 +3281,27 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
               const decrypted = await decryptWorkspaceFromLan(pulled.workspace);
               if (cancelled || !decrypted) return;
               if (pulled.version > lastLanVersionRef.current) {
-                skipNextLanPushRef.current = true;
+                const hasLocalPending =
+                  hasPendingLanChangesRef.current || lanSyncTimerRef.current !== null;
                 lastLanVersionRef.current = pulled.version;
-                syncPrivateSafePasscodeFromLan(decrypted);
                 recordSyncedBaseline(decrypted.notes);
-                setDb(decrypted);
+                if (hasLocalPending) {
+                  const merged = mergeDatabaseStates(
+                    decrypted,
+                    dbRef.current,
+                    isLanClientRef.current,
+                    lastSyncedNotesByIdRef.current
+                  );
+                  syncPrivateSafePasscodeFromLan(merged);
+                  skipNextLanPushRef.current = false;
+                  hasPendingLanChangesRef.current = true;
+                  setHasPendingLanChanges(true);
+                  commitDb(merged);
+                } else {
+                  skipNextLanPushRef.current = true;
+                  syncPrivateSafePasscodeFromLan(decrypted);
+                  commitDb(decrypted);
+                }
                 setLanLastSyncedAt(Date.now());
               }
             }
@@ -3052,6 +3312,7 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
           if (!cancelled) {
             hasPendingLanChangesRef.current = false;
             setHasPendingLanChanges(false);
+            clearLanClientRecoveryStorage();
             setLanSyncError(null);
             setLanLastSyncedAt(Date.now());
           }
@@ -3060,6 +3321,7 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
         if (cancelled) return;
         const msg = err instanceof Error ? err.message : '';
         if (msg.includes('401') || msg.toLowerCase().includes('authentication')) {
+          const beforeDb = dbRef.current;
           for (const h of preFlushHandlersRef.current) {
             try {
               h.fn();
@@ -3067,36 +3329,22 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
               // Ignore pre-flush handler errors
             }
           }
+          if (dbRef.current !== beforeDb) {
+            hasPendingLanChangesRef.current = true;
+            setHasPendingLanChanges(true);
+          }
           if (isLanClient && hasPendingLanChangesRef.current) {
-            const rawSnap = dbRef.current;
-            const cachedSeal = privateSealKeyRef.current;
-            let safeState: DatabaseState;
-            if (cachedSeal) {
-              safeState = sealPrivateNotesInStateWithKey(
-                rawSnap,
-                cachedSeal.key,
-                cachedSeal.saltBase64,
-                cachedSeal.iterations
-              );
-            } else {
-              const keptNotes = rawSnap.notes.filter(
-                (n) => !n.isPrivate || isNoteAlreadySealed(n)
-              );
-              const privateUnsealedIds = new Set(
-                rawSnap.notes
-                  .filter((n) => n.isPrivate && !isNoteAlreadySealed(n))
-                  .map((n) => n.id)
-              );
-              safeState = {
-                ...rawSnap,
-                notes: keptNotes,
-                history: rawSnap.history.filter((h) => !privateUnsealedIds.has(h.noteId)),
-              };
-            }
+            const safeState = buildSafeLanRecoveryState(
+              dbRef.current,
+              privateSealKeyRef.current,
+              privatePinRef.current
+            );
+            const baseNotesCopy = new Map(lastSyncedNotesByIdRef.current);
             pendingReconnectRecoveryRef.current = {
               state: safeState,
-              baseNotes: new Map(lastSyncedNotesByIdRef.current),
+              baseNotes: baseNotesCopy,
             };
+            saveLanClientRecoveryEncrypted(safeState, baseNotesCopy, lanE2eeKeyRef.current);
           }
           setLanToken(null);
           lanE2eePassphraseRef.current = null;
@@ -3112,7 +3360,7 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
             setHasPendingLanChanges(false);
             setLanClientUnlocked(false);
             performLockPrivateSafe(false);
-            setDb(createEmptyDatabaseState());
+            commitDb(createEmptyDatabaseState());
             setLanSyncError(
               hadPending
                 ? 'Session expired with unsaved edits. Reconnect to sync your changes.'
@@ -3143,10 +3391,15 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
     syncPrivateSafePasscodeFromLan,
     recordSyncedBaseline,
     performLockPrivateSafe,
+    commitDb,
   ]);
 
   const pushWithConflictMerge = useCallback(
-    (localState: DatabaseState, tokenToUse: string): Promise<number> => {
+    (
+      localState: DatabaseState,
+      tokenToUse: string,
+      options?: { keepalive?: boolean }
+    ): Promise<number> => {
       const task = async (): Promise<number> => {
         let currentState = localState;
         let expected = lastLanVersionRef.current > 0 ? lastLanVersionRef.current : 1;
@@ -3155,7 +3408,7 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
           await uploadMissingLanBlobs(currentState, tokenToUse);
           const payload = await encryptWorkspaceForLan(currentState);
           try {
-            const res = await pushLanWorkspace(payload, tokenToUse, expected);
+            const res = await pushLanWorkspace(payload, tokenToUse, expected, options);
             lastLanVersionRef.current = Math.max(lastLanVersionRef.current, res.version);
             recordSyncedBaseline(currentState.notes);
             return res.version;
@@ -3187,7 +3440,7 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
             skipNextLanPushRef.current = true;
             lastLanVersionRef.current = remoteVersion;
             recordSyncedBaseline(merged.notes);
-            setDb(merged);
+            commitDb(merged);
             currentState = merged;
             expected = remoteVersion > 0 ? remoteVersion : 1;
           }
@@ -3200,6 +3453,7 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
       return next;
     },
     [
+      commitDb,
       decryptWorkspaceFromLan,
       encryptWorkspaceForLan,
       syncPrivateSafePasscodeFromLan,
@@ -3232,6 +3486,7 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
         await pushWithConflictMerge(dbRef.current, lanToken);
         hasPendingLanChangesRef.current = false;
         setHasPendingLanChanges(false);
+        clearLanClientRecoveryStorage();
         setLanSyncError(null);
         setLanLastSyncedAt(Date.now());
       } catch (err) {
@@ -3273,6 +3528,7 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
     if (!canPush || !activeToken) return;
 
     const flushPendingLan = () => {
+      const beforeDb = dbRef.current;
       for (const h of preFlushHandlersRef.current) {
         try {
           h.fn();
@@ -3280,16 +3536,33 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
           // Ignore pre-flush handler errors
         }
       }
+      if (dbRef.current !== beforeDb) {
+        hasPendingLanChangesRef.current = true;
+        setHasPendingLanChanges(true);
+      }
       if (lanSyncTimerRef.current !== null) {
         window.clearTimeout(lanSyncTimerRef.current);
         lanSyncTimerRef.current = null;
         hasPendingLanChangesRef.current = true;
       }
       if (!hasPendingLanChangesRef.current) return;
-      void pushWithConflictMerge(dbRef.current, activeToken)
+      if (isLanClientRef.current) {
+        const safeState = buildSafeLanRecoveryState(
+          dbRef.current,
+          privateSealKeyRef.current,
+          privatePinRef.current
+        );
+        saveLanClientRecoveryEncrypted(
+          safeState,
+          lastSyncedNotesByIdRef.current,
+          lanE2eeKeyRef.current
+        );
+      }
+      void pushWithConflictMerge(dbRef.current, activeToken, { keepalive: true })
         .then(() => {
           hasPendingLanChangesRef.current = false;
           setHasPendingLanChanges(false);
+          clearLanClientRecoveryStorage();
           setLanSyncError(null);
           setLanLastSyncedAt(Date.now());
         })
@@ -3329,8 +3602,11 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
         lanE2eeKeyRef.current = null;
       }
       uploadedLanBlobIdsRef.current.clear();
-      const recovery = pendingReconnectRecoveryRef.current;
+      const memRecovery = pendingReconnectRecoveryRef.current;
       pendingReconnectRecoveryRef.current = null;
+      const diskRecovery = memRecovery ? null : await loadLanClientRecoveryEncrypted(password);
+      const recovery = memRecovery || diskRecovery;
+
       let mergedToPush: DatabaseState | null = null;
       if (res.workspace) {
         const decrypted = await decryptWorkspaceFromLan(res.workspace);
@@ -3345,15 +3621,24 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
             syncPrivateSafePasscodeFromLan(merged);
             skipNextLanPushRef.current = true;
             recordSyncedBaseline(decrypted.notes);
-            setDb(merged);
+            commitDb(merged);
             mergedToPush = merged;
           } else {
             skipNextLanPushRef.current = true;
             syncPrivateSafePasscodeFromLan(decrypted);
             recordSyncedBaseline(decrypted.notes);
-            setDb(decrypted);
+            commitDb(decrypted);
           }
         }
+      } else if (recovery) {
+        syncPrivateSafePasscodeFromLan(recovery.state);
+        skipNextLanPushRef.current = true;
+        commitDb(recovery.state);
+        mergedToPush = recovery.state;
+      }
+      if (!lanE2eeKeyRef.current) {
+        const derived = await encryptE2eeWorkspace('{}', password);
+        lanE2eeKeyRef.current = { key: derived.key, saltBase64: derived.saltBase64 };
       }
       setLanToken(res.token);
       lastLanVersionRef.current = res.version || 1;
@@ -3367,6 +3652,7 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
           .then(() => {
             hasPendingLanChangesRef.current = false;
             setHasPendingLanChanges(false);
+            clearLanClientRecoveryStorage();
             setLanSyncError(null);
             setLanLastSyncedAt(Date.now());
             emitToast('Reconnected and synced your unsaved edits');
@@ -3379,6 +3665,7 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
       if (status) setLanStatus(status);
     },
     [
+      commitDb,
       decryptWorkspaceFromLan,
       emitToast,
       pushWithConflictMerge,
@@ -3389,6 +3676,7 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
 
   const lockLanClient = useCallback(async () => {
     pendingReconnectRecoveryRef.current = null;
+    clearLanClientRecoveryStorage();
     hasPendingLanChangesRef.current = false;
     setHasPendingLanChanges(false);
     setLanSyncError(null);
@@ -3406,8 +3694,8 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
     setLanClientUnlocked(false);
     performLockPrivateSafe(false);
     clearAttachmentMemoryCache();
-    setDb(createEmptyDatabaseState());
-  }, [lanToken, performLockPrivateSafe]);
+    commitDb(createEmptyDatabaseState());
+  }, [commitDb, lanToken, performLockPrivateSafe]);
 
   const unlockHostLanControls = useCallback(
     async (password: string) => {
@@ -3426,11 +3714,23 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
           if (pulled.workspace) {
             const decrypted = await decryptWorkspaceFromLan(pulled.workspace);
             if (decrypted) {
-              skipNextLanPushRef.current = true;
               syncedVersion = pulled.version || syncedVersion;
-              syncPrivateSafePasscodeFromLan(decrypted);
+              const merged = mergeDatabaseStates(
+                decrypted,
+                dbRef.current,
+                false,
+                lastSyncedNotesByIdRef.current
+              );
+              const hostHadLocalEdits =
+                JSON.stringify(merged) !== JSON.stringify(decrypted);
+              syncPrivateSafePasscodeFromLan(merged);
               recordSyncedBaseline(decrypted.notes);
-              setDb(decrypted);
+              skipNextLanPushRef.current = !hostHadLocalEdits;
+              if (hostHadLocalEdits) {
+                hasPendingLanChangesRef.current = true;
+                setHasPendingLanChanges(true);
+              }
+              commitDb(merged);
               setLanLastSyncedAt(Date.now());
             }
           }
@@ -3443,7 +3743,7 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
       setLanStatus(status);
       emitToast('Local network controls unlocked');
     },
-    [decryptWorkspaceFromLan, emitToast, syncPrivateSafePasscodeFromLan, recordSyncedBaseline]
+    [commitDb, decryptWorkspaceFromLan, emitToast, syncPrivateSafePasscodeFromLan, recordSyncedBaseline]
   );
 
   const startHostLanServer = useCallback(
@@ -3575,6 +3875,7 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
       await pushWithConflictMerge(dbRef.current, tokenToUse);
       hasPendingLanChangesRef.current = false;
       setHasPendingLanChanges(false);
+      clearLanClientRecoveryStorage();
       setLanSyncError(null);
       setLanLastSyncedAt(Date.now());
       const status = await fetchLanMode(tokenToUse).catch(() => null);

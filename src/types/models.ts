@@ -105,6 +105,12 @@ export interface Note {
   } | null;
 }
 
+export interface DeletionTombstones {
+  notes: Record<string, number>;
+  notebooks: Record<string, number>;
+  tags: Record<string, number>;
+}
+
 export interface Notebook {
   id: number;
   name: string;
@@ -120,6 +126,7 @@ export interface Tag {
   name: string;
   colorHex: string;
   noteCount: number;
+  createdTimestamp?: number;
 }
 
 export interface NoteHistory {

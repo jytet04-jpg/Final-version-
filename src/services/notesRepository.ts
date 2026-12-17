@@ -1,6 +1,7 @@
 import {
   AppSettings,
   DeleteNotebookAction,
+  DeletionTombstones,
   Note,
   NoteAttachment,
   NoteBlock,
@@ -17,6 +18,7 @@ import {
   decryptTextWithKey,
   decryptWithPassphrase,
   deriveAesKey,
+  deriveAesKeySync,
   EncryptedEnvelope,
   encryptTextWithKey,
   encryptWithPassphrase,
@@ -31,13 +33,18 @@ import {
   idbDelete,
   idbGet,
   idbSet,
+  idbSetMany,
   isIndexedDbAvailable,
   tryIdbSetSync,
 } from './indexedDbStorage';
 import { randomBytes } from '@noble/ciphers/utils.js';
 
 const DB_STORAGE_KEY = 'ls_notes_database_v1';
+const PLAIN_DB_SEQ_KEY = 'ls_notes_plain_seq_v1';
+const PLAIN_DB_SHADOW_KEY = 'ls_notes_plain_shadow_v1';
 const ENCRYPTED_VAULT_KEY = 'ls_notes_encrypted_vault_v1';
+const VAULT_SEQ_KEY = 'ls_notes_vault_seq_v1';
+const ENCRYPTED_VAULT_SHADOW_KEY = 'ls_notes_vault_shadow_v1';
 const ENCRYPTED_VAULT_FLAG_KEY = 'ls_notes_vault_encrypted_flag_v1';
 const PLAIN_OPT_OUT_KEY = 'ls_notes_plain_opt_out_v1';
 const SETTINGS_STORAGE_KEY = 'ls_notes_settings_v1';
@@ -48,6 +55,21 @@ export const MINDMAP_HIDDEN_FOLDERS_STORAGE_KEY = 'ls_notes_mindmap_hidden_folde
 
 const MAX_HISTORY_DATA_URI_LENGTH = 16_384;
 const MAX_HISTORY_PER_NOTE = 25;
+const MAX_SYNC_SHADOW_CHARS = 2_500_000;
+const TOMBSTONE_RETENTION_MS = 90 * 24 * 60 * 60 * 1000;
+let lastPersistSeq = 0;
+
+function nextPersistSeq(): number {
+  const now = Date.now();
+  lastPersistSeq = Math.max(now, lastPersistSeq + 1);
+  return lastPersistSeq;
+}
+
+function observePersistSeq(seq: unknown): void {
+  if (typeof seq === 'number' && Number.isFinite(seq) && seq > lastPersistSeq) {
+    lastPersistSeq = seq;
+  }
+}
 
 export interface MindMapPrefs {
   offsets: Record<string, { dx: number; dy: number }>;
@@ -78,6 +100,7 @@ export interface DatabaseState {
   nextId: number;
   privateSafePasscode?: string;
   pendingNotebookOps?: PendingNotebookOp[];
+  tombstones?: DeletionTombstones;
 }
 
 export const DEFAULT_SETTINGS: AppSettings = {
@@ -126,6 +149,84 @@ export const DEFAULT_MINDMAP_PREFS: MindMapPrefs = {
   navMode: false,
 };
 
+export function normalizeTombstones(raw: unknown): DeletionTombstones | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const obj = raw as Partial<DeletionTombstones>;
+  const cutoff = Date.now() - TOMBSTONE_RETENTION_MS;
+  const cleanRecord = (
+    input: unknown,
+    normalizeKey?: (k: string) => string
+  ): Record<string, number> => {
+    const out: Record<string, number> = {};
+    if (!input || typeof input !== 'object') return out;
+    for (const [k, v] of Object.entries(input as Record<string, unknown>)) {
+      if (typeof v === 'number' && Number.isFinite(v) && v >= cutoff) {
+        const key = normalizeKey ? normalizeKey(k) : k;
+        if (key) {
+          out[key] = Math.max(out[key] || 0, v);
+        }
+      }
+    }
+    return out;
+  };
+  const notes = cleanRecord(obj.notes);
+  const notebooks = cleanRecord(obj.notebooks);
+  const tags = cleanRecord(obj.tags, (k) => k.trim().toLowerCase());
+  if (
+    Object.keys(notes).length === 0 &&
+    Object.keys(notebooks).length === 0 &&
+    Object.keys(tags).length === 0
+  ) {
+    return undefined;
+  }
+  return { notes, notebooks, tags };
+}
+
+export function withRecordedTombstones(
+  tombstones: DeletionTombstones | undefined,
+  additions: {
+    noteIds?: number[];
+    notebookIds?: number[];
+    tagNames?: string[];
+  },
+  timestamp = Date.now()
+): DeletionTombstones | undefined {
+  const base = normalizeTombstones(tombstones) || {
+    notes: {},
+    notebooks: {},
+    tags: {},
+  };
+  const notes = { ...base.notes };
+  const notebooks = { ...base.notebooks };
+  const tags = { ...base.tags };
+
+  if (additions.noteIds) {
+    for (const id of additions.noteIds) {
+      if (typeof id === 'number' && id > 0) {
+        const key = String(id);
+        notes[key] = Math.max(notes[key] || 0, timestamp);
+      }
+    }
+  }
+  if (additions.notebookIds) {
+    for (const id of additions.notebookIds) {
+      if (typeof id === 'number' && id > 0) {
+        const key = String(id);
+        notebooks[key] = Math.max(notebooks[key] || 0, timestamp);
+      }
+    }
+  }
+  if (additions.tagNames) {
+    for (const name of additions.tagNames) {
+      const clean = (name || '').trim().toLowerCase();
+      if (clean) {
+        tags[clean] = Math.max(tags[clean] || 0, timestamp);
+      }
+    }
+  }
+  return normalizeTombstones({ notes, notebooks, tags });
+}
+
 function normalizeParsedDatabaseState(parsed: unknown): DatabaseState {
   if (!parsed || typeof parsed !== 'object') {
     return createEmptyDatabaseState();
@@ -153,6 +254,7 @@ function normalizeParsedDatabaseState(parsed: unknown): DatabaseState {
           )
       )
     : [];
+  const tombstones = normalizeTombstones(candidate.tombstones);
   return {
     notes: Array.isArray(candidate.notes) ? candidate.notes : [],
     notebooks: Array.isArray(candidate.notebooks) ? candidate.notebooks : [],
@@ -161,6 +263,7 @@ function normalizeParsedDatabaseState(parsed: unknown): DatabaseState {
     nextId: typeof candidate.nextId === 'number' ? candidate.nextId : 1,
     ...(normalizedPasscode ? { privateSafePasscode: normalizedPasscode } : {}),
     ...(pendingNotebookOps.length > 0 ? { pendingNotebookOps } : {}),
+    ...(tombstones ? { tombstones } : {}),
   };
 }
 
@@ -291,6 +394,7 @@ async function scrubPlaintextIndexedDbKeys(): Promise<void> {
   await Promise.allSettled([
     idbDelete(SETTINGS_STORAGE_KEY),
     idbDelete(DB_STORAGE_KEY),
+    idbDelete(PLAIN_DB_SEQ_KEY),
     idbDelete(PLAIN_OPT_OUT_KEY),
   ]);
 }
@@ -301,7 +405,12 @@ function scrubPlaintextStorageSync(
   if (themePrefs) {
     saveDisplayThemePref(themePrefs);
   }
-  removeLegacyLocalKeys([SETTINGS_STORAGE_KEY, DB_STORAGE_KEY, PLAIN_OPT_OUT_KEY]);
+  removeLegacyLocalKeys([
+    SETTINGS_STORAGE_KEY,
+    DB_STORAGE_KEY,
+    PLAIN_DB_SHADOW_KEY,
+    PLAIN_OPT_OUT_KEY,
+  ]);
   clearPlainMindMapPrefs();
 }
 
@@ -437,9 +546,44 @@ export function saveDatabaseState(state: DatabaseState): StorageWriteResult {
   }
 }
 
+function writeSyncShadow(key: string, seq: number, payload: unknown): void {
+  try {
+    const serialized = JSON.stringify({ seq, payload });
+    if (serialized.length <= MAX_SYNC_SHADOW_CHARS) {
+      localStorage.setItem(key, serialized);
+    }
+  } catch {
+    // Ignore localStorage quota failures cleanly
+  }
+}
+
+function readSyncShadow<T>(key: string): { seq: number; payload: T } | null {
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { seq?: unknown; payload?: unknown };
+    if (
+      parsed &&
+      typeof parsed === 'object' &&
+      typeof parsed.seq === 'number' &&
+      Number.isFinite(parsed.seq) &&
+      parsed.payload !== undefined
+    ) {
+      return { seq: parsed.seq, payload: parsed.payload as T };
+    }
+  } catch {
+    // Ignore malformed shadow
+  }
+  return null;
+}
+
 export function flushDatabaseStateSync(state: DatabaseState): boolean {
-  if (isIndexedDbAvailable() && tryIdbSetSync(DB_STORAGE_KEY, state)) {
-    return true;
+  const seq = nextPersistSeq();
+  if (isIndexedDbAvailable()) {
+    writeSyncShadow(PLAIN_DB_SHADOW_KEY, seq, state);
+    if (tryIdbSetSync(DB_STORAGE_KEY, state)) {
+      return true;
+    }
   }
   return saveDatabaseState(state).ok;
 }
@@ -448,10 +592,14 @@ export async function saveDatabaseStateAsync(
   state: DatabaseState
 ): Promise<StorageWriteResult> {
   return enqueueStorageWrite(async () => {
+    const seq = nextPersistSeq();
     if (isIndexedDbAvailable()) {
       try {
-        await idbSet(DB_STORAGE_KEY, state);
-        removeLegacyLocalKeys([DB_STORAGE_KEY]);
+        await idbSetMany([
+          [DB_STORAGE_KEY, state],
+          [PLAIN_DB_SEQ_KEY, seq],
+        ]);
+        removeLegacyLocalKeys([DB_STORAGE_KEY, PLAIN_DB_SHADOW_KEY]);
         return { ok: true };
       } catch (err) {
         if (isQuotaExceededError(err)) {
@@ -475,12 +623,14 @@ export async function inspectStorageBootstrap(): Promise<StorageBootstrapResult>
 
   if (isIndexedDbAvailable()) {
     try {
-      const [idbVault, idbPlainDb, idbRawSettings, idbOptOut] = await Promise.all([
+      const [idbVault, idbPlainDb, idbPlainSeq, idbRawSettings, idbOptOut] = await Promise.all([
         idbGet<unknown>(ENCRYPTED_VAULT_KEY),
         idbGet<unknown>(DB_STORAGE_KEY),
+        idbGet<number>(PLAIN_DB_SEQ_KEY),
         idbGet<Partial<AppSettings>>(SETTINGS_STORAGE_KEY),
         idbGet<string>(PLAIN_OPT_OUT_KEY),
       ]);
+      observePersistSeq(idbPlainSeq);
 
       let resolvedSettings = localSettings;
       if (idbRawSettings && typeof idbRawSettings === 'object') {
@@ -507,7 +657,11 @@ export async function inspectStorageBootstrap(): Promise<StorageBootstrapResult>
         );
       }
 
-      if (isEncryptedEnvelope(idbVault)) {
+      const vaultShadow = readSyncShadow<unknown>(ENCRYPTED_VAULT_SHADOW_KEY);
+      const hasValidVaultShadow = Boolean(
+        vaultShadow && isEncryptedEnvelope(vaultShadow.payload)
+      );
+      if (isEncryptedEnvelope(idbVault) || hasValidVaultShadow) {
         setEncryptedVaultFlag(true);
         removeLegacyLocalKeys([ENCRYPTED_VAULT_KEY]);
         scrubPlaintextStorageSync(resolvedSettings);
@@ -564,6 +718,52 @@ export async function inspectStorageBootstrap(): Promise<StorageBootstrapResult>
           () => undefined
         );
       }
+
+      const plainShadow = readSyncShadow<unknown>(PLAIN_DB_SHADOW_KEY);
+      const idbSeqNum = typeof idbPlainSeq === 'number' && Number.isFinite(idbPlainSeq) ? idbPlainSeq : 0;
+      if (plainShadow && plainShadow.seq > idbSeqNum && typeof plainShadow.payload === 'object' && plainShadow.payload) {
+        observePersistSeq(plainShadow.seq);
+        const recoveredState = normalizeParsedDatabaseState(plainShadow.payload);
+        await enqueueStorageWrite(() =>
+          idbSetMany([
+            [DB_STORAGE_KEY, recoveredState],
+            [PLAIN_DB_SEQ_KEY, plainShadow.seq],
+          ])
+        ).catch(() => undefined);
+        removeLegacyLocalKeys([DB_STORAGE_KEY, PLAIN_DB_SHADOW_KEY]);
+        return {
+          vaultEncrypted: false,
+          plainOptOut,
+          initialDb: recoveredState,
+          settings: resolvedSettings,
+          mindMapPrefs: localMindMapPrefs,
+          usingIndexedDb: true,
+        };
+      }
+      removeLegacyLocalKeys([PLAIN_DB_SHADOW_KEY]);
+
+      const plainShadow = readSyncShadow<unknown>(PLAIN_DB_SHADOW_KEY);
+      const idbSeqNum = typeof idbPlainSeq === 'number' && Number.isFinite(idbPlainSeq) ? idbPlainSeq : 0;
+      if (plainShadow && plainShadow.seq > idbSeqNum && typeof plainShadow.payload === 'object' && plainShadow.payload) {
+        observePersistSeq(plainShadow.seq);
+        const recoveredState = normalizeParsedDatabaseState(plainShadow.payload);
+        await enqueueStorageWrite(() =>
+          idbSetMany([
+            [DB_STORAGE_KEY, recoveredState],
+            [PLAIN_DB_SEQ_KEY, plainShadow.seq],
+          ])
+        ).catch(() => undefined);
+        removeLegacyLocalKeys([DB_STORAGE_KEY, PLAIN_DB_SHADOW_KEY]);
+        return {
+          vaultEncrypted: false,
+          plainOptOut,
+          initialDb: recoveredState,
+          settings: resolvedSettings,
+          mindMapPrefs: localMindMapPrefs,
+          usingIndexedDb: true,
+        };
+      }
+      removeLegacyLocalKeys([PLAIN_DB_SHADOW_KEY]);
 
       if (idbPlainDb && typeof idbPlainDb === 'object') {
         removeLegacyLocalKeys([DB_STORAGE_KEY]);
@@ -658,12 +858,16 @@ export async function createEncryptedVault(
   );
 
   await enqueueStorageWrite(async () => {
+    const seq = nextPersistSeq();
     if (isIndexedDbAvailable()) {
       try {
-        await idbSet(ENCRYPTED_VAULT_KEY, envelope);
+        await idbSetMany([
+          [ENCRYPTED_VAULT_KEY, envelope],
+          [VAULT_SEQ_KEY, seq],
+        ]);
         setEncryptedVaultFlag(true);
         await scrubPlaintextIndexedDbKeys();
-        removeLegacyLocalKeys([ENCRYPTED_VAULT_KEY]);
+        removeLegacyLocalKeys([ENCRYPTED_VAULT_KEY, ENCRYPTED_VAULT_SHADOW_KEY]);
         scrubPlaintextStorageSync(extras?.vaultSettings);
         return;
       } catch (err) {
@@ -703,13 +907,33 @@ export async function loadEncryptedVault(
   needsMigrationReseal: boolean;
 }> {
   let parsedEnvelope: unknown = null;
+  let idbEnvelope: unknown = null;
+  let idbSeq = 0;
 
   if (isIndexedDbAvailable()) {
     try {
-      parsedEnvelope = await idbGet<EncryptedEnvelope>(ENCRYPTED_VAULT_KEY);
+      const [vaultVal, seqVal] = await Promise.all([
+        idbGet<EncryptedEnvelope>(ENCRYPTED_VAULT_KEY),
+        idbGet<number>(VAULT_SEQ_KEY),
+      ]);
+      idbEnvelope = vaultVal;
+      if (typeof seqVal === 'number' && Number.isFinite(seqVal)) {
+        idbSeq = seqVal;
+        observePersistSeq(seqVal);
+      }
     } catch {
-      parsedEnvelope = null;
+      idbEnvelope = null;
     }
+  }
+
+  const vaultShadow = readSyncShadow<unknown>(ENCRYPTED_VAULT_SHADOW_KEY);
+  let recoveredFromShadow = false;
+  if (vaultShadow && vaultShadow.seq > idbSeq && isEncryptedEnvelope(vaultShadow.payload)) {
+    observePersistSeq(vaultShadow.seq);
+    parsedEnvelope = vaultShadow.payload;
+    recoveredFromShadow = true;
+  } else {
+    parsedEnvelope = idbEnvelope;
   }
 
   if (!parsedEnvelope) {
@@ -737,15 +961,27 @@ export async function loadEncryptedVault(
     key = decrypted.key;
     saltBase64 = decrypted.saltBase64;
   } catch {
-    throw new Error('Incorrect master password.');
+    if (recoveredFromShadow && isEncryptedEnvelope(idbEnvelope)) {
+      try {
+        const fallbackDecrypted = await decryptWithPassphrase(idbEnvelope, passphrase);
+        plaintext = fallbackDecrypted.plaintext;
+        key = fallbackDecrypted.key;
+        saltBase64 = fallbackDecrypted.saltBase64;
+        recoveredFromShadow = false;
+      } catch {
+        throw new Error('Incorrect master password.');
+      }
+    } else {
+      throw new Error('Incorrect master password.');
+    }
   }
 
+  let needsMigrationReseal = recoveredFromShadow;
   try {
     const parsedObj = JSON.parse(plaintext) as Record<string, unknown>;
     const state = normalizeParsedDatabaseState(parsedObj);
 
     let vaultSettings: AppSettings;
-    let needsMigrationReseal = false;
     if (parsedObj.vaultSettings && typeof parsedObj.vaultSettings === 'object') {
       vaultSettings = normalizeSettingsRecord(
         parsedObj.vaultSettings as Partial<AppSettings>
@@ -847,10 +1083,14 @@ export function flushEncryptedVaultWithKeySync(
       saltBase64,
       VAULT_PBKDF2_ITERATIONS
     );
-    if (isIndexedDbAvailable() && tryIdbSetSync(ENCRYPTED_VAULT_KEY, envelope)) {
-      setEncryptedVaultFlag(true);
-      scrubPlaintextStorageSync(extras?.vaultSettings);
-      return true;
+    const seq = nextPersistSeq();
+    if (isIndexedDbAvailable()) {
+      writeSyncShadow(ENCRYPTED_VAULT_SHADOW_KEY, seq, envelope);
+      if (tryIdbSetSync(ENCRYPTED_VAULT_KEY, envelope)) {
+        setEncryptedVaultFlag(true);
+        scrubPlaintextStorageSync(extras?.vaultSettings);
+        return true;
+      }
     }
     localStorage.setItem(ENCRYPTED_VAULT_KEY, JSON.stringify(envelope));
     setEncryptedVaultFlag(true);
@@ -883,12 +1123,16 @@ export async function saveEncryptedVaultWithKeyAsync(
       };
     }
 
+    const seq = nextPersistSeq();
     if (isIndexedDbAvailable()) {
       try {
-        await idbSet(ENCRYPTED_VAULT_KEY, envelope);
+        await idbSetMany([
+          [ENCRYPTED_VAULT_KEY, envelope],
+          [VAULT_SEQ_KEY, seq],
+        ]);
         setEncryptedVaultFlag(true);
         await scrubPlaintextIndexedDbKeys();
-        removeLegacyLocalKeys([ENCRYPTED_VAULT_KEY]);
+        removeLegacyLocalKeys([ENCRYPTED_VAULT_KEY, ENCRYPTED_VAULT_SHADOW_KEY]);
         scrubPlaintextStorageSync(extras?.vaultSettings);
         return { ok: true };
       } catch (err) {
@@ -990,15 +1234,20 @@ export function sortNotesList(notes: Note[], sortOrder: NoteSortOrder): Note[] {
 
 export function purgeOldTrashFromState(state: DatabaseState, daysOld = 30): DatabaseState {
   const cutoff = Date.now() - daysOld * 24 * 60 * 60 * 1000;
-  const keptNotes = state.notes.filter(
-    (n) => !(n.isInTrash && n.trashedTimestamp > 0 && n.trashedTimestamp < cutoff)
-  );
-  if (keptNotes.length === state.notes.length) return state;
+  const purgedIds: number[] = [];
+  const keptNotes = state.notes.filter((n) => {
+    const expired = n.isInTrash && n.trashedTimestamp > 0 && n.trashedTimestamp < cutoff;
+    if (expired) purgedIds.push(n.id);
+    return !expired;
+  });
+  if (purgedIds.length === 0) return state;
   const keptIds = new Set(keptNotes.map((n) => n.id));
+  const tombstones = withRecordedTombstones(state.tombstones, { noteIds: purgedIds });
   return {
     ...state,
     notes: keptNotes,
     history: state.history.filter((h) => keptIds.has(h.noteId)),
+    ...(tombstones ? { tombstones } : {}),
   };
 }
 
@@ -1292,11 +1541,18 @@ export function deleteNotebooksBatchWithActionInState(
     }
   }
 
+  const tombstones = withRecordedTombstones(
+    state.tombstones,
+    { notebookIds: Array.from(deleteSet) },
+    now
+  );
+
   return {
     ...state,
     notes: updatedNotes,
     notebooks: state.notebooks.filter((nb) => !deleteSet.has(nb.id)),
     pendingNotebookOps: nextPendingOps.length > 0 ? nextPendingOps : undefined,
+    ...(tombstones ? { tombstones } : {}),
   };
 }
 
@@ -1440,6 +1696,62 @@ export function sealPrivateNotesInStateWithKey(
     notes: sealedNotes,
     history: remainingHistory,
   };
+}
+
+export function sealPrivateNotesInStateSync(
+  state: DatabaseState,
+  pin: string
+): DatabaseState {
+  const cleanPin = (pin || '').trim();
+  if (!cleanPin) return state;
+  const needsSealing = state.notes.some((n) => n.isPrivate && !isNoteAlreadySealed(n));
+  const privateIds = new Set(state.notes.filter((n) => n.isPrivate).map((n) => n.id));
+  const hasExposedHistory = state.history.some((h) => privateIds.has(h.noteId));
+  if (!needsSealing && !hasExposedHistory) {
+    return state;
+  }
+
+  const saltBytes = randomBytes(16);
+  const saltBase64 = bytesToBase64(saltBytes);
+  const key = deriveAesKeySync(cleanPin, saltBytes, PIN_PBKDF2_ITERATIONS);
+  try {
+    return sealPrivateNotesInStateWithKey(
+      state,
+      key,
+      saltBase64,
+      PIN_PBKDF2_ITERATIONS
+    );
+  } finally {
+    key.fill(0);
+  }
+}
+
+export function sealPrivateNotesInStateSync(
+  state: DatabaseState,
+  pin: string
+): DatabaseState {
+  const cleanPin = (pin || '').trim();
+  if (!cleanPin) return state;
+  const needsSealing = state.notes.some((n) => n.isPrivate && !isNoteAlreadySealed(n));
+  const privateIds = new Set(state.notes.filter((n) => n.isPrivate).map((n) => n.id));
+  const hasExposedHistory = state.history.some((h) => privateIds.has(h.noteId));
+  if (!needsSealing && !hasExposedHistory) {
+    return state;
+  }
+
+  const saltBytes = randomBytes(16);
+  const saltBase64 = bytesToBase64(saltBytes);
+  const key = deriveAesKeySync(cleanPin, saltBytes, PIN_PBKDF2_ITERATIONS);
+  try {
+    return sealPrivateNotesInStateWithKey(
+      state,
+      key,
+      saltBase64,
+      PIN_PBKDF2_ITERATIONS
+    );
+  } finally {
+    key.fill(0);
+  }
 }
 
 export async function sealPrivateNotesInState(
