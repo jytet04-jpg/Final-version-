@@ -16,6 +16,7 @@ import { parseSketchList } from '../constants/theme';
 import {
   bytesToBase64,
   EncryptedExportEnvelope,
+  encryptExportBlobChunked,
   encryptWithPassphrase,
 } from './cryptoService';
 import {
@@ -1400,6 +1401,85 @@ export async function executeExport(options: ExportOptions): Promise<ExportResul
       privateSafePasscode
     );
 
+    const rewriteNoteAssetsForZip = (
+      note: Note,
+      rootAssetPathByUri: Map<string, string>
+    ): Note => {
+      if (rootAssetPathByUri.size === 0) return note;
+      let nextAttachmentsJson = note.attachmentsJson;
+      if (note.attachmentsJson) {
+        try {
+          const parsed = JSON.parse(note.attachmentsJson);
+          if (Array.isArray(parsed)) {
+            nextAttachmentsJson = JSON.stringify(
+              parsed.map((item) => {
+                if (!item || typeof item !== 'object') return item;
+                const att = item as NoteAttachment;
+                const mapped = att.uriOrPath ? rootAssetPathByUri.get(att.uriOrPath) : undefined;
+                return mapped ? { ...att, uriOrPath: mapped } : att;
+              })
+            );
+          }
+        } catch {
+          // Keep original attachmentsJson
+        }
+      }
+      let nextBlocksJson = note.blocksJson;
+      if (note.blocksJson) {
+        try {
+          const parsed = JSON.parse(note.blocksJson);
+          if (Array.isArray(parsed)) {
+            nextBlocksJson = JSON.stringify(
+              parsed.map((blk) => {
+                if (!blk || typeof blk !== 'object') return blk;
+                const block = blk as NoteBlock;
+                if (block.kind === 'ATTACHMENT' && block.attachment?.uriOrPath) {
+                  const mapped = rootAssetPathByUri.get(block.attachment.uriOrPath);
+                  return mapped
+                    ? { ...block, attachment: { ...block.attachment, uriOrPath: mapped } }
+                    : block;
+                }
+                if (block.kind === 'SKETCH' && block.dataUrl) {
+                  const mapped = rootAssetPathByUri.get(block.dataUrl);
+                  return mapped ? { ...block, dataUrl: mapped } : block;
+                }
+                return block;
+              })
+            );
+          }
+        } catch {
+          // Keep original blocksJson
+        }
+      }
+      let nextSketchPath = note.sketchPath;
+      if (note.sketchPath) {
+        if (note.sketchPath.trim().startsWith('[')) {
+          try {
+            const parsed = JSON.parse(note.sketchPath);
+            if (Array.isArray(parsed)) {
+              nextSketchPath = JSON.stringify(
+                parsed.map((s) =>
+                  typeof s === 'string' && rootAssetPathByUri.has(s)
+                    ? rootAssetPathByUri.get(s)!
+                    : s
+                )
+              );
+            }
+          } catch {
+            // Keep original sketchPath
+          }
+        } else if (rootAssetPathByUri.has(note.sketchPath)) {
+          nextSketchPath = rootAssetPathByUri.get(note.sketchPath)!;
+        }
+      }
+      return {
+        ...note,
+        attachmentsJson: nextAttachmentsJson,
+        blocksJson: nextBlocksJson,
+        sketchPath: nextSketchPath,
+      };
+    };
+
     for (let idx = 0; idx < notes.length; idx++) {
       const rawNote = notes[idx];
       const safeName = sanitizeFilenameSegment(
@@ -1415,6 +1495,7 @@ export async function executeExport(options: ExportOptions): Promise<ExportResul
 
       const blocks = extractOrderedBlocks(rawNote);
       const assetPathByUri = new Map<string, string>();
+      const rootAssetPathByUri = new Map<string, string>();
       for (const blk of blocks) {
         let uri = '';
         let hint = 'asset';
@@ -1450,7 +1531,8 @@ export async function executeExport(options: ExportOptions): Promise<ExportResul
           const safeHint = sanitizeFilenameSegment(hint.replace(/\.[^/.]+$/, ''), 'asset');
           const assetExt = mimeToExtension(resolvedMime, hint);
           const assetFileName = `${assetSeq++}_${safeHint}${assetExt}`;
-          zip.file(`assets/${assetFileName}`, loadedBytes);
+          zip.file(`assets/${assetFileName}`, loadedBytes, { compression: 'STORE' });
+          rootAssetPathByUri.set(uri, `assets/${assetFileName}`);
           assetPathByUri.set(
             uri,
             hasFolder ? `../assets/${assetFileName}` : `assets/${assetFileName}`
@@ -1466,23 +1548,45 @@ export async function executeExport(options: ExportOptions): Promise<ExportResul
         buildMarkdownNote(rawNote, includeMetadata, mdAssetResolver)
       );
 
-      const hydratedForJson = await hydrateSingleNoteForExport(rawNote);
-      jsonParts.push((idx > 0 ? ',\n' : '') + JSON.stringify(hydratedForJson, null, 2));
+      const noteForZipJson = rewriteNoteAssetsForZip(rawNote, rootAssetPathByUri);
+      jsonParts.push((idx > 0 ? ',\n' : '') + JSON.stringify(noteForZipJson, null, 2));
     }
 
     jsonParts.push('\n  ]\n}');
     zip.file('inkpad_backup.json', new Blob(jsonParts, { type: 'application/json' }));
-    blob = await zip.generateAsync({ type: 'blob' });
+    blob = await zip.generateAsync({
+      type: 'blob',
+      streamFiles: true,
+      compression: 'DEFLATE',
+      compressionOptions: { level: 6 },
+    });
   } else {
     blob = await buildPdfBlob(notes, includeHeader, includeMetadata);
   }
 
   const cleanPass = encryptionPassword?.trim();
   if (cleanPass) {
+    const STREAMING_ENCRYPT_THRESHOLD_BYTES = 8 * 1024 * 1024;
+    if (blob.size > STREAMING_ENCRYPT_THRESHOLD_BYTES) {
+      const chunkedBlob = await encryptExportBlobChunked(blob, cleanPass, {
+        originalFormat: format,
+        originalFilename: finalFilename,
+        originalMimeType: mimeType,
+      });
+      const encryptedFilename = `${cleanBase.replace(/\.[^/.]+$/, '')}.inkpad.enc`;
+      return deliverExportBlob(
+        chunkedBlob,
+        encryptedFilename,
+        'application/octet-stream',
+        preferShare
+      );
+    }
+
     const rawToEncrypt = isTextFormat
       ? await blob.text()
       : bytesToBase64(new Uint8Array(await blob.arrayBuffer()));
-    const { envelope } = await encryptWithPassphrase(rawToEncrypt, cleanPass);
+    const { envelope, key } = await encryptWithPassphrase(rawToEncrypt, cleanPass);
+    key.fill(0);
     const wrapped: EncryptedExportEnvelope = {
       ...envelope,
       app: 'InkPad',

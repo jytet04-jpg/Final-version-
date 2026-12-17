@@ -32,6 +32,8 @@ export function LocalNetworkScreen({ onOpenDrawer }: LocalNetworkScreenProps) {
     lanStatus,
     lanAuthenticated,
     lanLastSyncedAt,
+    lanSyncError,
+    hasPendingLanChanges,
     refreshLanStatus,
     lockLanClient,
     unlockHostLanControls,
@@ -293,12 +295,25 @@ export function LocalNetworkScreen({ onOpenDrawer }: LocalNetworkScreenProps) {
                 <span className="tabular-nums font-semibold">
                   {rawNotes.length} notes · {allNotebooks.length} notebooks · {allTags.length} tags
                 </span>
-                {lanLastSyncedAt && (
-                  <span className="ml-auto tabular-nums">
-                    Last synced {new Date(lanLastSyncedAt).toLocaleTimeString()}
-                  </span>
-                )}
+                <span className="ml-auto tabular-nums">
+                  {lanSyncError
+                    ? 'Sync retrying...'
+                    : hasPendingLanChanges
+                    ? 'Syncing changes...'
+                    : lanLastSyncedAt
+                    ? `Last synced ${new Date(lanLastSyncedAt).toLocaleTimeString()}`
+                    : ''}
+                </span>
               </div>
+
+              {lanSyncError && (
+                <div
+                  role="alert"
+                  className="rounded-xl border border-amber-300 dark:border-amber-800/70 bg-amber-50 dark:bg-amber-950/40 px-4 py-2.5 text-xs font-medium text-amber-800 dark:text-amber-200"
+                >
+                  {lanSyncError}
+                </div>
+              )}
 
               <div className="flex flex-wrap items-center gap-2.5">
                 <button
@@ -538,7 +553,9 @@ export function LocalNetworkScreen({ onOpenDrawer }: LocalNetworkScreenProps) {
                     <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-xs text-[#4A4458] dark:text-[#C8C0DD]">
                       <span className="tabular-nums">
                         Sharing {rawNotes.length} notes · {allNotebooks.length} notebooks
-                        {lanLastSyncedAt
+                        {lanSyncError
+                          ? ' · Sync retrying...'
+                          : lanLastSyncedAt
                           ? ` · Synced ${new Date(lanLastSyncedAt).toLocaleTimeString()}`
                           : ''}
                       </span>
@@ -551,6 +568,14 @@ export function LocalNetworkScreen({ onOpenDrawer }: LocalNetworkScreenProps) {
                         <span>Sync Now</span>
                       </button>
                     </div>
+                    {lanSyncError && (
+                      <div
+                        role="alert"
+                        className="rounded-xl border border-amber-300 dark:border-amber-800/70 bg-amber-50 dark:bg-amber-950/40 px-3 py-2 text-xs font-medium text-amber-800 dark:text-amber-200"
+                      >
+                        {lanSyncError}
+                      </div>
+                    )}
                   </div>
                 )}
               </section>

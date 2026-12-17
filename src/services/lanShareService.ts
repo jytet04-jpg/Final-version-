@@ -64,6 +64,7 @@ interface CapacitorLocalNetworkPlugin {
     base64Chunk: string;
   }) => Promise<{ ok: boolean }>;
   finishLanBlob?: (opts: { transferId: string }) => Promise<{ ok: boolean }>;
+  pruneLanBlobs?: (opts: { activeBlobIds: string[] }) => Promise<{ ok: boolean; deleted?: number }>;
   beginExportFile?: (opts: {
     filename: string;
     mimeType: string;
@@ -509,4 +510,29 @@ export async function pullLanBlob(
   const buf = await res.arrayBuffer();
   return new Uint8Array(buf);
 }
+
+export async function pruneLanBlobs(
+  activeBlobIds: string[],
+  token?: string | null
+): Promise<void> {
+  const validIds = activeBlobIds.filter((id) => LAN_BLOB_ID_REGEX.test(id));
+  const cap = getCapacitorLanPlugin();
+  if (cap) {
+    if (typeof cap.pruneLanBlobs === 'function') {
+      await cap.pruneLanBlobs({ activeBlobIds: validIds });
+    }
+    return;
+  }
+  if (!token) return;
+  const res = await fetch('/api/lan/blobs/prune', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({ activeBlobIds: validIds }),
+  });
+  if (!res.ok) return;
+}
+
 

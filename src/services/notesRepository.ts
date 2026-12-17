@@ -439,7 +439,6 @@ export function saveDatabaseState(state: DatabaseState): StorageWriteResult {
 
 export function flushDatabaseStateSync(state: DatabaseState): boolean {
   if (isIndexedDbAvailable() && tryIdbSetSync(DB_STORAGE_KEY, state)) {
-    removeLegacyLocalKeys([DB_STORAGE_KEY]);
     return true;
   }
   return saveDatabaseState(state).ok;
@@ -637,6 +636,15 @@ function buildEncryptedVaultJson(
     payload.mindMapPrefs = normalizeMindMapPrefs(extras.mindMapPrefs);
   }
   return JSON.stringify(payload);
+}
+
+export async function deriveVaultKeyMaterial(
+  passphrase: string
+): Promise<{ key: Uint8Array; saltBase64: string }> {
+  const saltBytes = randomBytes(16);
+  const saltBase64 = bytesToBase64(saltBytes);
+  const key = await deriveAesKey(passphrase, saltBytes, VAULT_PBKDF2_ITERATIONS);
+  return { key, saltBase64 };
 }
 
 export async function createEncryptedVault(
@@ -841,7 +849,6 @@ export function flushEncryptedVaultWithKeySync(
     );
     if (isIndexedDbAvailable() && tryIdbSetSync(ENCRYPTED_VAULT_KEY, envelope)) {
       setEncryptedVaultFlag(true);
-      removeLegacyLocalKeys([ENCRYPTED_VAULT_KEY]);
       scrubPlaintextStorageSync(extras?.vaultSettings);
       return true;
     }

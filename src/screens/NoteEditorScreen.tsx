@@ -886,6 +886,10 @@ export function NoteEditorScreen({
   const [editingSketchBlockId, setEditingSketchBlockId] = useState<string | null>(null);
   const [showColorMenu, setShowColorMenu] = useState(false);
   const [showAuthGate, setShowAuthGate] = useState(false);
+  const [showMovePrivateAuth, setShowMovePrivateAuth] = useState(false);
+  const [remoteConflictNote, setRemoteConflictNote] = useState<Note | null>(null);
+  const remoteConflictRef = useRef<Note | null>(null);
+  remoteConflictRef.current = remoteConflictNote;
   const [historyCounts, setHistoryCounts] = useState({ past: 0, future: 0 });
 
   const photoInputRef = useRef<HTMLInputElement>(null);
@@ -1425,6 +1429,7 @@ export function NoteEditorScreen({
   );
 
   const handleBack = () => {
+    setRemoteConflictNote(null);
     performSave(false, false);
     onBack();
   };
@@ -1439,7 +1444,7 @@ export function NoteEditorScreen({
 
   // Real debounced auto-save powered by settings.autoSaveSeconds
   useEffect(() => {
-    if (showAuthGate || !hydratedKeyRef.current) return;
+    if (showAuthGate || remoteConflictNote || !hydratedKeyRef.current) return;
     const cur = draftRef.current;
     if (areSnapshotsEqual(cur, lastSavedSnapshotRef.current)) return;
     const hasContent =
@@ -1450,7 +1455,7 @@ export function NoteEditorScreen({
     const delayMs = Math.max(1, settings.autoSaveSeconds || 2) * 1000;
     autoSaveTimerRef.current = window.setTimeout(() => {
       autoSaveTimerRef.current = null;
-      if (!showAuthGateRef.current) {
+      if (!showAuthGateRef.current && !remoteConflictRef.current) {
         performSaveRef.current(false, true);
       }
     }, delayMs);
@@ -1461,7 +1466,7 @@ export function NoteEditorScreen({
         autoSaveTimerRef.current = null;
       }
     };
-  }, [draft, settings.autoSaveSeconds, showAuthGate]);
+  }, [draft, settings.autoSaveSeconds, showAuthGate, remoteConflictNote]);
 
   // Flush dirty edits if the browser tab is hidden, closed, or editor unmounts
   useEffect(() => {
@@ -1476,7 +1481,9 @@ export function NoteEditorScreen({
         return;
       }
       if (!areSnapshotsEqual(draftRef.current, lastSavedSnapshotRef.current)) {
-        performSaveRef.current(false, true);
+        // When a remote LAN conflict was detected, record history (skipHistory=false) so remote content is preserved
+        const hasConflict = Boolean(remoteConflictRef.current);
+        performSaveRef.current(false, !hasConflict);
       }
     };
     const onVisibilityChange = () => {
@@ -1592,9 +1599,11 @@ export function NoteEditorScreen({
         lastSavedSnapshotRef.current = cloneSnapshot(refreshedSnapshot);
         setDraft(refreshedSnapshot);
         setHistoryCounts({ past: 0, future: 0 });
+        setRemoteConflictNote(null);
         emitToast('Note updated from LAN sync');
       } else {
-        emitToast('This note was updated on another device');
+        setRemoteConflictNote(activeSavedNote);
+        emitToast('This note was updated on another device — choose how to resolve');
       }
     } else if (lastKnownRemoteTsRef.current === 0 && remoteTs > 0) {
       lastKnownRemoteTsRef.current = remoteTs;
@@ -1610,6 +1619,10 @@ export function NoteEditorScreen({
 
   useEffect(() => {
     return registerBackHandler(() => {
+      if (showMovePrivateAuth) {
+        setShowMovePrivateAuth(false);
+        return true;
+      }
       if (showAuthGate) {
         onBack();
         return true;
@@ -1626,7 +1639,14 @@ export function NoteEditorScreen({
       handleBackRef.current();
       return true;
     });
-  }, [registerBackHandler, showAuthGate, showSketchCanvas, showColorMenu, onBack]);
+  }, [
+    registerBackHandler,
+    showMovePrivateAuth,
+    showAuthGate,
+    showSketchCanvas,
+    showColorMenu,
+    onBack,
+  ]);
 
   const insertBlocksAtCursor = useCallback(
     (newBlocks: NoteBlock[]) => {
@@ -1804,25 +1824,36 @@ export function NoteEditorScreen({
     if (!files || files.length === 0) return;
 
     const addedBlocks: NoteBlock[] = [];
-    for (const file of Array.from(files)) {
-      const resolvedMime = file.type || fallbackMime;
-      const uriOrPath = await saveAttachmentBlob(file, resolvedMime);
-      addedBlocks.push({
-        id: crypto.randomUUID(),
-        kind: 'ATTACHMENT',
-        attachment: {
+    try {
+      for (const file of Array.from(files)) {
+        const resolvedMime = file.type || fallbackMime;
+        const uriOrPath = await saveAttachmentBlob(file, resolvedMime);
+        addedBlocks.push({
           id: crypto.randomUUID(),
-          name: file.name,
-          uriOrPath,
-          mimeType: resolvedMime,
-          sizeBytes: file.size,
-          addedTimestamp: Date.now(),
-        },
-      });
+          kind: 'ATTACHMENT',
+          attachment: {
+            id: crypto.randomUUID(),
+            name: file.name,
+            uriOrPath,
+            mimeType: resolvedMime,
+            sizeBytes: file.size,
+            addedTimestamp: Date.now(),
+          },
+        });
+      }
+      if (addedBlocks.length > 0) {
+        insertBlocksAtCursor(addedBlocks);
+        emitToast(`Added ${addedBlocks.length} ${kindLabel}`);
+      }
+    } catch (err) {
+      if (addedBlocks.length > 0) {
+        insertBlocksAtCursor(addedBlocks);
+      }
+      const msg = err instanceof Error ? err.message : '';
+      emitToast(msg || 'Failed to save attachment to device storage');
+    } finally {
+      e.target.value = '';
     }
-    insertBlocksAtCursor(addedBlocks);
-    emitToast(`Added ${addedBlocks.length} ${kindLabel}`);
-    e.target.value = '';
   };
 
   const handleAddSketch = () => {
@@ -2099,34 +2130,39 @@ export function NoteEditorScreen({
           setShowSketchCanvas(false);
           setEditingSketchBlockId(null);
           void (async () => {
-            let storedUri = dataUrl;
-            const parsed = dataUrlToBytes(dataUrl);
-            if (parsed) {
-              storedUri = await saveAttachmentBlob(parsed.bytes, 'image/png');
+            try {
+              let storedUri = dataUrl;
+              const parsed = dataUrlToBytes(dataUrl);
+              if (parsed) {
+                storedUri = await saveAttachmentBlob(parsed.bytes, 'image/png');
+              }
+              if (editingId) {
+                applyDraftChange(
+                  (prev) => ({
+                    ...prev,
+                    blocks: prev.blocks.map((b) =>
+                      b.id === editingId && b.kind === 'SKETCH'
+                        ? { ...b, dataUrl: storedUri, paperStyle: nextPaperStyle }
+                        : b
+                    ),
+                  }),
+                  'immediate'
+                );
+              } else {
+                insertBlocksAtCursor([
+                  {
+                    id: crypto.randomUUID(),
+                    kind: 'SKETCH',
+                    dataUrl: storedUri,
+                    paperStyle: nextPaperStyle,
+                  },
+                ]);
+              }
+              emitToast('Sketch saved to note');
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : '';
+              emitToast(msg || 'Failed to save sketch to device storage');
             }
-            if (editingId) {
-              applyDraftChange(
-                (prev) => ({
-                  ...prev,
-                  blocks: prev.blocks.map((b) =>
-                    b.id === editingId && b.kind === 'SKETCH'
-                      ? { ...b, dataUrl: storedUri, paperStyle: nextPaperStyle }
-                      : b
-                  ),
-                }),
-                'immediate'
-              );
-            } else {
-              insertBlocksAtCursor([
-                {
-                  id: crypto.randomUUID(),
-                  kind: 'SKETCH',
-                  dataUrl: storedUri,
-                  paperStyle: nextPaperStyle,
-                },
-              ]);
-            }
-            emitToast('Sketch saved to note');
           })();
         }}
         onCancel={() => {
@@ -2327,7 +2363,10 @@ export function NoteEditorScreen({
 
           <button
             type="button"
-            onClick={() => handleSave(true)}
+            onClick={() => {
+              setRemoteConflictNote(null);
+              handleSave(true);
+            }}
             className="ml-1 flex items-center gap-1.5 rounded-xl bg-[#673AB7] hover:bg-[#5E35B1] px-3.5 py-1.5 text-xs font-semibold text-white"
           >
             <Check className="h-4 w-4" />
@@ -2335,6 +2374,89 @@ export function NoteEditorScreen({
           </button>
         </div>
       </header>
+
+      {remoteConflictNote && (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-300 dark:border-amber-700/60 bg-amber-50 dark:bg-amber-950/50 px-3 sm:px-6 py-2.5 text-xs text-amber-900 dark:text-amber-200"
+        >
+          <span className="font-semibold">
+            Updated on another device while you were editing. Auto-save is paused until you choose:
+          </span>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                const remote = remoteConflictNote;
+                const linkedNb =
+                  remote.notebookId !== null
+                    ? allNotebooks.find((item) => item.id === remote.notebookId)
+                    : undefined;
+                const refreshedBlocks = hydrateBlocksFromNote(remote);
+                const refreshedSnapshot: EditorSnapshot = {
+                  title: remote.title,
+                  notebookId: linkedNb ? linkedNb.id : remote.notebookId,
+                  notebookName: linkedNb ? linkedNb.name : remote.notebookName || 'Uncategorized',
+                  tagsCsv: remote.tagsCsv || '',
+                  colorHex: linkedNb ? linkedNb.colorHex : remote.colorHex || '#FFFFFF',
+                  isPinned: remote.isPinned,
+                  isFavorite: remote.isFavorite,
+                  isPrivate: remote.isPrivate,
+                  noteFont: remote.fontName || settings.editorFontFamily,
+                  noteFontSize: remote.fontSizeSp || settings.editorFontSizeSp,
+                  blocks: refreshedBlocks,
+                };
+                pendingBurstBaseRef.current = null;
+                historyRef.current = {
+                  past: [],
+                  present: cloneSnapshot(refreshedSnapshot),
+                  future: [],
+                };
+                draftRef.current = refreshedSnapshot;
+                lastSavedSnapshotRef.current = cloneSnapshot(refreshedSnapshot);
+                setDraft(refreshedSnapshot);
+                setHistoryCounts({ past: 0, future: 0 });
+                setRemoteConflictNote(null);
+                emitToast('Loaded remote version');
+              }}
+              className="rounded-lg border border-amber-400 dark:border-amber-600 bg-white dark:bg-[#1E1835] px-2.5 py-1 font-semibold hover:bg-amber-100 dark:hover:bg-amber-900/40"
+            >
+              Load Remote Version
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                const remote = remoteConflictNote;
+                saveNote(
+                  {
+                    ...remote,
+                    id: 0,
+                    title: `${remote.title.trim() || 'Untitled'} (Remote Copy)`,
+                    updatedTimestamp: Date.now(),
+                  },
+                  { skipHistory: true }
+                );
+                setRemoteConflictNote(null);
+                handleSave(true);
+                emitToast('Saved remote version as a copy and kept yours');
+              }}
+              className="rounded-lg bg-[#673AB7] px-2.5 py-1 font-semibold text-white hover:bg-[#5E35B1]"
+            >
+              Keep Mine & Copy Remote
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setRemoteConflictNote(null);
+                handleSave(true);
+              }}
+              className="rounded-lg border border-amber-400 dark:border-amber-600 px-2.5 py-1 font-semibold hover:bg-amber-100 dark:hover:bg-amber-900/40"
+            >
+              Overwrite Remote
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Metadata Controls Row */}
       <div className="flex flex-wrap items-center gap-2 border-b border-black/10 dark:border-white/10 px-3 sm:px-6 py-2.5 text-xs">
@@ -2407,17 +2529,7 @@ export function NoteEditorScreen({
               return;
             }
             if (next && !isPrivateSafeUnlocked) {
-              const savedId = saveNote(
-                { ...buildNotePayload(), isPrivate: true },
-                { skipHistory: false }
-              );
-              if (savedId > 0 && currentNoteIdRef.current === 0) {
-                currentNoteIdRef.current = savedId;
-                setCurrentNoteId(savedId);
-              }
-              applyDraftChange((prev) => ({ ...prev, isPrivate: true }), 'immediate');
-              setShowAuthGate(true);
-              emitToast('Moved to PrivateSafe');
+              setShowMovePrivateAuth(true);
               return;
             }
             applyDraftChange((prev) => ({ ...prev, isPrivate: next }), 'immediate');
@@ -3099,6 +3211,33 @@ export function NoteEditorScreen({
         onChange={(e) => handleFilesSelected(e, 'audio file(s)', 'audio/mpeg')}
         className="hidden"
       />
+
+      {showMovePrivateAuth && (
+        <PrivateSafeAuthDialog
+          isSetPasscodeMode={!settings.privateSafePasscode}
+          onConfirm={(code) => {
+            if (!settings.privateSafePasscode) {
+              if (isLanClient) {
+                emitToast('PrivateSafe passcode must be set on the host device');
+                return false;
+              }
+              setPrivateSafePasscode(code);
+              setShowMovePrivateAuth(false);
+              applyDraftChange((prev) => ({ ...prev, isPrivate: true }), 'immediate');
+              emitToast('Moved to PrivateSafe');
+              return true;
+            }
+            const ok = unlockPrivateSafe(code);
+            if (ok) {
+              setShowMovePrivateAuth(false);
+              applyDraftChange((prev) => ({ ...prev, isPrivate: true }), 'immediate');
+              emitToast('Moved to PrivateSafe');
+            }
+            return ok;
+          }}
+          onDismiss={() => setShowMovePrivateAuth(false)}
+        />
+      )}
     </div>
   );
 }

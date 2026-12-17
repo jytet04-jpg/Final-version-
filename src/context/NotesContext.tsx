@@ -28,13 +28,13 @@ import {
   compactAttachmentsForHistory,
   compactBlocksForHistory,
   createEmptyDatabaseState,
-  createEncryptedVault,
   DatabaseState,
   DEFAULT_MINDMAP_PREFS,
   DEFAULT_SETTINGS,
   deleteNotebooksBatchWithActionInState,
   deleteNotebookWithActionInState,
   derivePrivateSealKey,
+  deriveVaultKeyMaterial,
   flushDatabaseStateSync,
   flushEncryptedVaultWithKeySync,
   hasEncryptedVault,
@@ -91,6 +91,7 @@ import {
   LanStatus,
   loginLan,
   logoutLan,
+  pruneLanBlobs,
   pullLanBlob,
   pullLanWorkspace,
   pushLanBlob,
@@ -105,6 +106,16 @@ import {
 import { pickNextNotebookColor } from '../constants/theme';
 
 export type VaultMode = 'checking' | 'setup' | 'locked' | 'unlocked';
+
+export class PrivateSafeUnlockRequiredError extends Error {
+  readonly requiredPasscodeHash?: string;
+
+  constructor(requiredPasscodeHash?: string) {
+    super('Unlock PrivateSafe to restore private notes securely.');
+    this.name = 'PrivateSafeUnlockRequiredError';
+    this.requiredPasscodeHash = requiredPasscodeHash;
+  }
+}
 
 function hydrateDatabaseState(raw: DatabaseState): DatabaseState {
   const loaded = purgeOldTrashFromState(raw, 30);
@@ -435,6 +446,8 @@ interface NotesContextValue {
   lanStatus: LanStatus | null;
   lanAuthenticated: boolean;
   lanLastSyncedAt: number | null;
+  lanSyncError: string | null;
+  hasPendingLanChanges: boolean;
   refreshLanStatus: () => Promise<void>;
   unlockLanClient: (password: string) => Promise<void>;
   lockLanClient: () => Promise<void>;
@@ -505,8 +518,12 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
   const [lanStatus, setLanStatus] = useState<LanStatus | null>(null);
   const [lanToken, setLanToken] = useState<string | null>(null);
   const [lanLastSyncedAt, setLanLastSyncedAt] = useState<number | null>(null);
+  const [lanSyncError, setLanSyncError] = useState<string | null>(null);
+  const [hasPendingLanChanges, setHasPendingLanChanges] = useState<boolean>(false);
   const lanTokenRef = useRef<string | null>(lanToken);
   lanTokenRef.current = lanToken;
+  const lanServerRunningRef = useRef<boolean>(false);
+  lanServerRunningRef.current = Boolean(lanStatus?.serverRunning);
   const lastLanVersionRef = useRef<number>(0);
   const skipNextLanPushRef = useRef<boolean>(false);
   const lanPushQueueRef = useRef<Promise<unknown>>(Promise.resolve());
@@ -514,6 +531,13 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
   const lanE2eeKeyRef = useRef<{ key: Uint8Array; saltBase64: string } | null>(null);
   const uploadedLanBlobIdsRef = useRef<Set<string>>(new Set());
   const lastSyncedNotesByIdRef = useRef<Map<number, Note>>(new Map());
+  const hasPendingLanChangesRef = useRef<boolean>(false);
+  const lanSyncTimerRef = useRef<number | null>(null);
+  const lastLanWarnAtRef = useRef<number>(0);
+  const pendingReconnectRecoveryRef = useRef<{
+    state: DatabaseState;
+    baseNotes: Map<number, Note>;
+  } | null>(null);
   const privatePinRef = useRef<string | null>(null);
   const privateSealKeyRef = useRef<{
     key: Uint8Array;
@@ -536,6 +560,7 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
   mindMapPrefsRef.current = mindMapPrefs;
   const lastQuotaWarnAtRef = useRef<number>(0);
   const pendingPersistTimerRef = useRef<number | null>(null);
+  const pendingLockPersistRef = useRef<Promise<void> | null>(null);
 
   const commitDb = useCallback(
     (updater: DatabaseState | ((prev: DatabaseState) => DatabaseState)): DatabaseState => {
@@ -598,6 +623,13 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
     if (hasOpaqueSealedNote) return;
     const referenced = collectReferencedBlobIds(state.notes, state.history);
     void pruneOrphanedBlobs(referenced);
+    if (
+      !isLanClientRef.current &&
+      lanServerRunningRef.current &&
+      (lanTokenRef.current || getCapacitorLanPlugin())
+    ) {
+      void pruneLanBlobs(Array.from(referenced), lanTokenRef.current).catch(() => undefined);
+    }
   }, []);
 
   const migrateLegacyAttachmentsForState = useCallback(async (initialNotes: Note[]) => {
@@ -974,24 +1006,41 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
       setIsPrivateSafeUnlocked(false);
       if (cachedSeal) {
         try {
-          const sealed = sealPrivateNotesInStateWithKey(
-            dbRef.current,
-            cachedSeal.key,
-            cachedSeal.saltBase64,
-            cachedSeal.iterations
-          );
-          if (sealed !== dbRef.current) {
-            skipNextLanPushRef.current = Boolean(lanTokenRef.current);
-            commitDb(sealed);
-          }
+          commitDb((prev) => {
+            const sealed = sealPrivateNotesInStateWithKey(
+              prev,
+              cachedSeal.key,
+              cachedSeal.saltBase64,
+              cachedSeal.iterations
+            );
+            if (sealed !== prev) {
+              skipNextLanPushRef.current = Boolean(lanTokenRef.current);
+            }
+            return sealed;
+          });
         } finally {
           cachedSeal.key.fill(0);
         }
       } else if (pinToSeal) {
-        void sealPrivateNotesInState(dbRef.current, pinToSeal).then((sealed) => {
-          if (sealed !== dbRef.current && !isPrivateSafeUnlockedRef.current) {
-            skipNextLanPushRef.current = Boolean(lanTokenRef.current);
-            commitDb(sealed);
+        void derivePrivateSealKey(pinToSeal).then((derived) => {
+          if (!derived) return;
+          try {
+            if (isPrivateSafeUnlockedRef.current) return;
+            commitDb((prev) => {
+              if (isPrivateSafeUnlockedRef.current) return prev;
+              const sealed = sealPrivateNotesInStateWithKey(
+                prev,
+                derived.key,
+                derived.saltBase64,
+                derived.iterations
+              );
+              if (sealed !== prev) {
+                skipNextLanPushRef.current = Boolean(lanTokenRef.current);
+              }
+              return sealed;
+            });
+          } finally {
+            derived.key.fill(0);
           }
         });
       }
@@ -1193,6 +1242,15 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
       options?: { skipHistory?: boolean }
     ): number => {
       const isCreating = !noteInput.id || noteInput.id === 0;
+      if (
+        isCreating &&
+        noteInput.isPrivate &&
+        settingsRef.current.privateSafePasscode &&
+        !isPrivateSafeUnlockedRef.current
+      ) {
+        emitToast('Unlock PrivateSafe before creating private notes');
+        return 0;
+      }
       const allocatedId = isCreating ? nextIdRef.current++ : (noteInput.id as number);
       commitDb((prev) => {
         const now = Date.now();
@@ -1200,6 +1258,13 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
         let finalNote: Note;
 
         if (isCreating) {
+          if (
+            noteInput.isPrivate &&
+            settingsRef.current.privateSafePasscode &&
+            !isPrivateSafeUnlockedRef.current
+          ) {
+            return prev;
+          }
           const newId = Math.max(allocatedId, prev.nextId);
           nextIdRef.current = Math.max(nextIdRef.current, newId + 1);
           const targetNb =
@@ -1557,11 +1622,24 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
         emitToast('Unlock PrivateSafe before removing a note from PrivateSafe');
         return;
       }
+      if (isPrivate && !isPrivateSafeUnlockedRef.current) {
+        if (isLanClientRef.current && !settingsRef.current.privateSafePasscode) {
+          emitToast('PrivateSafe passcode must be set on the host device');
+          return;
+        }
+        if (settingsRef.current.privateSafePasscode) {
+          emitToast('Unlock PrivateSafe before moving a note to PrivateSafe');
+          return;
+        }
+      }
       commitDb((prev) => ({
         ...prev,
         notes: prev.notes.map((n) => {
           if (n.id !== noteId) return n;
           if (n.isPrivate && !isPrivate && !isPrivateSafeUnlockedRef.current) return n;
+          if (isPrivate && settingsRef.current.privateSafePasscode && !isPrivateSafeUnlockedRef.current) {
+            return n;
+          }
           return { ...n, isPrivate, updatedTimestamp: Date.now() };
         }),
       }));
@@ -1904,11 +1982,59 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
 
       if (previousPin) {
         void (async () => {
-          let working = await unsealPrivateNotesInState(dbRef.current, previousPin);
-          if (options?.keepLockState && !isPrivateSafeUnlockedRef.current) {
-            working = await sealPrivateNotesInState(working, clean);
+          const snapshot = dbRef.current;
+          const unsealedSnapshot = await unsealPrivateNotesInState(snapshot, previousPin);
+          const unsealedById = new Map<number, Note>();
+          for (const note of unsealedSnapshot.notes) {
+            if (note.isPrivate && !isNoteAlreadySealed(note)) {
+              unsealedById.set(note.id, note);
+            }
           }
-          commitDb({ ...working, privateSafePasscode: hashed });
+          const snapshotHistoryIds = new Set(snapshot.history.map((h) => h.id));
+          const restoredHistories = unsealedSnapshot.history.filter(
+            (h) => !snapshotHistoryIds.has(h.id)
+          );
+          const shouldReseal = Boolean(
+            options?.keepLockState && !isPrivateSafeUnlockedRef.current
+          );
+          const sealKey = shouldReseal ? await derivePrivateSealKey(clean) : null;
+          try {
+            commitDb((prev) => {
+              const nextNotes = prev.notes.map((n) => {
+                const unlockedNote = unsealedById.get(n.id);
+                return unlockedNote && isNoteAlreadySealed(n) ? unlockedNote : n;
+              });
+              const prevHistoryIds = new Set(prev.history.map((h) => h.id));
+              const newHistories = restoredHistories.filter(
+                (h) => !prevHistoryIds.has(h.id)
+              );
+              const mergedHistory =
+                newHistories.length > 0
+                  ? [...newHistories, ...prev.history].sort(
+                      (a, b) => b.timestamp - a.timestamp
+                    )
+                  : prev.history;
+              const stillHasSealed = nextNotes.some(isNoteAlreadySealed);
+              let nextState: DatabaseState = {
+                ...prev,
+                notes: nextNotes,
+                history: mergedHistory,
+                privateSafePasscode: hashed,
+                pendingNotebookOps: stillHasSealed ? prev.pendingNotebookOps : undefined,
+              };
+              if (sealKey && !isPrivateSafeUnlockedRef.current) {
+                nextState = sealPrivateNotesInStateWithKey(
+                  nextState,
+                  sealKey.key,
+                  sealKey.saltBase64,
+                  sealKey.iterations
+                );
+              }
+              return nextState;
+            });
+          } finally {
+            sealKey?.key.fill(0);
+          }
         })();
       }
 
@@ -1953,14 +2079,60 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
         isPrivateSafeUnlockedRef.current = true;
         setIsPrivateSafeUnlocked(true);
         if (cleanPin) {
-          void unsealPrivateNotesInState(dbRef.current, cleanPin).then((unsealed) => {
-            if (unsealed !== dbRef.current && isPrivateSafeUnlockedRef.current) {
-              skipNextLanPushRef.current = Boolean(lanTokenRef.current);
-              commitDb(unsealed);
-              scheduleOrphanBlobCleanup(unsealed);
-              if (lanTokenRef.current) {
-                void uploadMissingLanBlobsRef.current(unsealed, lanTokenRef.current).catch(() => undefined);
+          const snapshot = dbRef.current;
+          void unsealPrivateNotesInState(snapshot, cleanPin).then((unsealedSnapshot) => {
+            if (!isPrivateSafeUnlockedRef.current || unsealedSnapshot === snapshot) return;
+            const unsealedById = new Map<number, Note>();
+            for (const note of unsealedSnapshot.notes) {
+              if (note.isPrivate && !isNoteAlreadySealed(note)) {
+                unsealedById.set(note.id, note);
               }
+            }
+            const snapshotHistoryIds = new Set(snapshot.history.map((h) => h.id));
+            const restoredHistories = unsealedSnapshot.history.filter(
+              (h) => !snapshotHistoryIds.has(h.id)
+            );
+            let appliedState: DatabaseState | null = null;
+            skipNextLanPushRef.current = Boolean(lanTokenRef.current);
+            commitDb((prev) => {
+              if (!isPrivateSafeUnlockedRef.current) return prev;
+              let anyChanged = false;
+              const nextNotes = prev.notes.map((n) => {
+                const unlockedNote = unsealedById.get(n.id);
+                if (!unlockedNote || !isNoteAlreadySealed(n)) return n;
+                anyChanged = true;
+                return unlockedNote;
+              });
+              const prevHistoryIds = new Set(prev.history.map((h) => h.id));
+              const newHistories = restoredHistories.filter(
+                (h) => !prevHistoryIds.has(h.id)
+              );
+              if (!anyChanged && newHistories.length === 0) {
+                return prev;
+              }
+              const mergedHistory =
+                newHistories.length > 0
+                  ? [...newHistories, ...prev.history].sort(
+                      (a, b) => b.timestamp - a.timestamp
+                    )
+                  : prev.history;
+              const stillHasSealed = nextNotes.some(isNoteAlreadySealed);
+              const nextState: DatabaseState = {
+                ...prev,
+                notes: nextNotes,
+                history: mergedHistory,
+                pendingNotebookOps: stillHasSealed ? prev.pendingNotebookOps : undefined,
+              };
+              appliedState = nextState;
+              return nextState;
+            });
+            if (appliedState) {
+              scheduleOrphanBlobCleanup(appliedState);
+              if (lanTokenRef.current) {
+                void uploadMissingLanBlobsRef.current(appliedState, lanTokenRef.current).catch(() => undefined);
+              }
+            } else {
+              skipNextLanPushRef.current = false;
             }
           });
         }
@@ -2266,27 +2438,37 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
         for (const n of insertedNotes) {
           nextState = appendHistorySnapshot(nextState, n, 'Imported from file');
         }
+        void migrateLegacyAttachmentsForState(insertedNotes);
         return nextState;
       });
       return parsedNotes.length;
     },
-    [commitDb]
+    [commitDb, migrateLegacyAttachmentsForState]
   );
 
   const restoreFullBackupJson = useCallback(
     (jsonString: string): number => {
       const bundle = parseJsonBundle(jsonString, 'Uncategorized');
-      if (
-        !isLanClientRef.current &&
-        bundle.privateSafePasscode &&
-        !settingsRef.current.privateSafePasscode
-      ) {
-        const storedPasscode = isHashedPasscode(bundle.privateSafePasscode)
+      const localPasscode = settingsRef.current.privateSafePasscode;
+      const backupPasscode = bundle.privateSafePasscode
+        ? isHashedPasscode(bundle.privateSafePasscode)
           ? bundle.privateSafePasscode
-          : hashPasscode(bundle.privateSafePasscode);
+          : hashPasscode(bundle.privateSafePasscode)
+        : undefined;
+      const hasUnsealedPrivateNotes = bundle.notes.some(
+        (n) => Boolean(n.isPrivate) && !isNoteAlreadySealed(n as Note)
+      );
+      if (
+        hasUnsealedPrivateNotes &&
+        !isPrivateSafeUnlockedRef.current &&
+        (localPasscode || backupPasscode)
+      ) {
+        throw new PrivateSafeUnlockRequiredError(localPasscode || backupPasscode);
+      }
+      if (!isLanClientRef.current && backupPasscode && !localPasscode) {
         const updatedSettings = {
           ...settingsRef.current,
-          privateSafePasscode: storedPasscode,
+          privateSafePasscode: backupPasscode,
         };
         settingsRef.current = updatedSettings;
         setSettings(updatedSettings);
@@ -2294,7 +2476,7 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
           const res = saveSettings(updatedSettings);
           reportStorageWriteResult(res);
         }
-        commitDb((prev) => ({ ...prev, privateSafePasscode: storedPasscode }));
+        commitDb((prev) => ({ ...prev, privateSafePasscode: backupPasscode }));
       }
       const count = ingestParsedBundle(bundle, 'Uncategorized');
       const privateCount = bundle.notes.filter((n) => n.isPrivate && !n.isInTrash).length;
@@ -2865,10 +3047,57 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
             }
           }
         }
+        if (hasPendingLanChangesRef.current) {
+          await pushWithConflictMerge(dbRef.current, lanToken);
+          if (!cancelled) {
+            hasPendingLanChangesRef.current = false;
+            setHasPendingLanChanges(false);
+            setLanSyncError(null);
+            setLanLastSyncedAt(Date.now());
+          }
+        }
       } catch (err) {
         if (cancelled) return;
         const msg = err instanceof Error ? err.message : '';
         if (msg.includes('401') || msg.toLowerCase().includes('authentication')) {
+          for (const h of preFlushHandlersRef.current) {
+            try {
+              h.fn();
+            } catch {
+              // Ignore pre-flush handler errors
+            }
+          }
+          if (isLanClient && hasPendingLanChangesRef.current) {
+            const rawSnap = dbRef.current;
+            const cachedSeal = privateSealKeyRef.current;
+            let safeState: DatabaseState;
+            if (cachedSeal) {
+              safeState = sealPrivateNotesInStateWithKey(
+                rawSnap,
+                cachedSeal.key,
+                cachedSeal.saltBase64,
+                cachedSeal.iterations
+              );
+            } else {
+              const keptNotes = rawSnap.notes.filter(
+                (n) => !n.isPrivate || isNoteAlreadySealed(n)
+              );
+              const privateUnsealedIds = new Set(
+                rawSnap.notes
+                  .filter((n) => n.isPrivate && !isNoteAlreadySealed(n))
+                  .map((n) => n.id)
+              );
+              safeState = {
+                ...rawSnap,
+                notes: keptNotes,
+                history: rawSnap.history.filter((h) => !privateUnsealedIds.has(h.noteId)),
+              };
+            }
+            pendingReconnectRecoveryRef.current = {
+              state: safeState,
+              baseNotes: new Map(lastSyncedNotesByIdRef.current),
+            };
+          }
           setLanToken(null);
           lanE2eePassphraseRef.current = null;
           if (lanE2eeKeyRef.current) {
@@ -2878,11 +3107,25 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
           uploadedLanBlobIdsRef.current.clear();
           lastSyncedNotesByIdRef.current.clear();
           if (isLanClient) {
+            const hadPending = hasPendingLanChangesRef.current;
+            hasPendingLanChangesRef.current = false;
+            setHasPendingLanChanges(false);
             setLanClientUnlocked(false);
             performLockPrivateSafe(false);
             setDb(createEmptyDatabaseState());
-            emitToastRef.current('Local network session disconnected');
+            setLanSyncError(
+              hadPending
+                ? 'Session expired with unsaved edits. Reconnect to sync your changes.'
+                : null
+            );
+            emitToastRef.current(
+              hadPending
+                ? 'LAN session expired — reconnect to sync your unsaved edits'
+                : 'Local network session disconnected'
+            );
           }
+        } else if (hasPendingLanChangesRef.current) {
+          setLanSyncError(msg || 'Local network sync paused — retrying automatically');
         }
       }
     }, 3000);
@@ -2980,16 +3223,35 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
       return;
     }
 
+    hasPendingLanChangesRef.current = true;
+    setHasPendingLanChanges(true);
+
     const timer = window.setTimeout(async () => {
+      lanSyncTimerRef.current = null;
       try {
         await pushWithConflictMerge(dbRef.current, lanToken);
+        hasPendingLanChangesRef.current = false;
+        setHasPendingLanChanges(false);
+        setLanSyncError(null);
         setLanLastSyncedAt(Date.now());
-      } catch {
-        // Ignore transient sync error
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Local network sync failed';
+        setLanSyncError(msg);
+        const now = Date.now();
+        if (now - lastLanWarnAtRef.current > 10_000) {
+          lastLanWarnAtRef.current = now;
+          emitToastRef.current('LAN sync failed — changes are queued to retry');
+        }
       }
     }, 350);
+    lanSyncTimerRef.current = timer;
 
-    return () => window.clearTimeout(timer);
+    return () => {
+      window.clearTimeout(timer);
+      if (lanSyncTimerRef.current === timer) {
+        lanSyncTimerRef.current = null;
+      }
+    };
   }, [
     db,
     isLanClient,
@@ -3000,6 +3262,64 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
     pushWithConflictMerge,
   ]);
 
+  // Flush pending LAN changes before tab hides/closes and warn LAN client on unsynced unload
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const activeToken = lanToken;
+    const canPush =
+      Boolean(activeToken) &&
+      ((isLanClient && lanClientUnlocked) ||
+        (!isLanClient && vaultMode === 'unlocked' && Boolean(lanStatus?.serverRunning)));
+    if (!canPush || !activeToken) return;
+
+    const flushPendingLan = () => {
+      for (const h of preFlushHandlersRef.current) {
+        try {
+          h.fn();
+        } catch {
+          // Ignore pre-flush handler errors
+        }
+      }
+      if (lanSyncTimerRef.current !== null) {
+        window.clearTimeout(lanSyncTimerRef.current);
+        lanSyncTimerRef.current = null;
+        hasPendingLanChangesRef.current = true;
+      }
+      if (!hasPendingLanChangesRef.current) return;
+      void pushWithConflictMerge(dbRef.current, activeToken)
+        .then(() => {
+          hasPendingLanChangesRef.current = false;
+          setHasPendingLanChanges(false);
+          setLanSyncError(null);
+          setLanLastSyncedAt(Date.now());
+        })
+        .catch(() => undefined);
+    };
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        flushPendingLan();
+      }
+    };
+
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      flushPendingLan();
+      if (isLanClient && hasPendingLanChangesRef.current) {
+        e.preventDefault();
+        e.returnValue = '';
+      }
+    };
+
+    window.addEventListener('pagehide', flushPendingLan);
+    window.addEventListener('beforeunload', onBeforeUnload);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      window.removeEventListener('pagehide', flushPendingLan);
+      window.removeEventListener('beforeunload', onBeforeUnload);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, [isLanClient, lanClientUnlocked, lanStatus?.serverRunning, lanToken, vaultMode, pushWithConflictMerge]);
+
   const unlockLanClient = useCallback(
     async (password: string) => {
       const res = await loginLan(password);
@@ -3009,26 +3329,69 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
         lanE2eeKeyRef.current = null;
       }
       uploadedLanBlobIdsRef.current.clear();
+      const recovery = pendingReconnectRecoveryRef.current;
+      pendingReconnectRecoveryRef.current = null;
+      let mergedToPush: DatabaseState | null = null;
       if (res.workspace) {
         const decrypted = await decryptWorkspaceFromLan(res.workspace);
         if (decrypted) {
-          skipNextLanPushRef.current = true;
-          syncPrivateSafePasscodeFromLan(decrypted);
-          recordSyncedBaseline(decrypted.notes);
-          setDb(decrypted);
+          if (recovery) {
+            const merged = mergeDatabaseStates(
+              decrypted,
+              recovery.state,
+              true,
+              recovery.baseNotes
+            );
+            syncPrivateSafePasscodeFromLan(merged);
+            skipNextLanPushRef.current = true;
+            recordSyncedBaseline(decrypted.notes);
+            setDb(merged);
+            mergedToPush = merged;
+          } else {
+            skipNextLanPushRef.current = true;
+            syncPrivateSafePasscodeFromLan(decrypted);
+            recordSyncedBaseline(decrypted.notes);
+            setDb(decrypted);
+          }
         }
       }
       setLanToken(res.token);
       lastLanVersionRef.current = res.version || 1;
       setLanClientUnlocked(true);
+      setLanSyncError(null);
       setLanLastSyncedAt(Date.now());
+      if (mergedToPush) {
+        hasPendingLanChangesRef.current = true;
+        setHasPendingLanChanges(true);
+        void pushWithConflictMerge(mergedToPush, res.token)
+          .then(() => {
+            hasPendingLanChangesRef.current = false;
+            setHasPendingLanChanges(false);
+            setLanSyncError(null);
+            setLanLastSyncedAt(Date.now());
+            emitToast('Reconnected and synced your unsaved edits');
+          })
+          .catch(() => {
+            setLanSyncError('Could not push recovered edits yet — retrying automatically');
+          });
+      }
       const status = await fetchLanMode(res.token).catch(() => null);
       if (status) setLanStatus(status);
     },
-    [decryptWorkspaceFromLan, syncPrivateSafePasscodeFromLan, recordSyncedBaseline]
+    [
+      decryptWorkspaceFromLan,
+      emitToast,
+      pushWithConflictMerge,
+      syncPrivateSafePasscodeFromLan,
+      recordSyncedBaseline,
+    ]
   );
 
   const lockLanClient = useCallback(async () => {
+    pendingReconnectRecoveryRef.current = null;
+    hasPendingLanChangesRef.current = false;
+    setHasPendingLanChanges(false);
+    setLanSyncError(null);
     if (lanToken) {
       await logoutLan(lanToken);
     }
@@ -3104,11 +3467,16 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
         });
         const effectiveToken = token || lanToken || (getCapacitorLanPlugin() ? 'native-host' : null);
         if (token) setLanToken(token);
+        lanServerRunningRef.current = Boolean(status.serverRunning);
         setLanStatus(status);
         lastLanVersionRef.current = status.workspaceVersion || 1;
         recordSyncedBaseline(dbRef.current.notes);
         if (effectiveToken) {
-          void uploadMissingLanBlobs(dbRef.current, effectiveToken).catch(() => undefined);
+          void uploadMissingLanBlobs(dbRef.current, effectiveToken)
+            .then(() => {
+              scheduleOrphanBlobCleanup(dbRef.current);
+            })
+            .catch(() => undefined);
         }
         setLanLastSyncedAt(Date.now());
         emitToast(`HTTPS E2EE server started on port ${status.port}`);
@@ -3203,15 +3571,27 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
   const syncLanNow = useCallback(async () => {
     const tokenToUse = lanToken || (getCapacitorLanPlugin() ? 'native-host' : '');
     if (!tokenToUse) return;
-    await pushWithConflictMerge(dbRef.current, tokenToUse);
-    setLanLastSyncedAt(Date.now());
-    const status = await fetchLanMode(tokenToUse).catch(() => null);
-    if (status) setLanStatus(status);
-    emitToast('Encrypted notes synced on local network');
+    try {
+      await pushWithConflictMerge(dbRef.current, tokenToUse);
+      hasPendingLanChangesRef.current = false;
+      setHasPendingLanChanges(false);
+      setLanSyncError(null);
+      setLanLastSyncedAt(Date.now());
+      const status = await fetchLanMode(tokenToUse).catch(() => null);
+      if (status) setLanStatus(status);
+      emitToast('Encrypted notes synced on local network');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Local network sync failed';
+      setLanSyncError(msg);
+      emitToast(msg);
+    }
   }, [lanToken, emitToast, pushWithConflictMerge]);
 
   const unlockVault = useCallback(
     async (password: string) => {
+      if (pendingLockPersistRef.current) {
+        await pendingLockPersistRef.current.catch(() => undefined);
+      }
       const {
         state,
         vaultSettings,
@@ -3254,6 +3634,9 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
 
   const setupVaultEncryption = useCallback(
     async (password: string) => {
+      if (pendingLockPersistRef.current) {
+        await pendingLockPersistRef.current.catch(() => undefined);
+      }
       const currentState: DatabaseState =
         settingsRef.current.privateSafePasscode &&
         dbRef.current.privateSafePasscode !== settingsRef.current.privateSafePasscode
@@ -3265,15 +3648,26 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
       const stateToEncrypt = privatePinRef.current
         ? await sealPrivateNotesInState(currentState, privatePinRef.current)
         : currentState;
-      const { key, saltBase64 } = await createEncryptedVault(stateToEncrypt, password, {
-        vaultSettings: settingsRef.current,
-        mindMapPrefs: mindMapPrefsRef.current,
-      });
-      await rekeyStoredBlobs(null, key);
+      const { key, saltBase64 } = await deriveVaultKeyMaterial(password);
+      try {
+        await rekeyStoredBlobs(null, key);
+        const saveRes = await saveEncryptedVaultWithKeyAsync(stateToEncrypt, key, saltBase64, {
+          vaultSettings: settingsRef.current,
+          mindMapPrefs: mindMapPrefsRef.current,
+        });
+        if (!saveRes.ok) {
+          await rekeyStoredBlobs(key, null).catch(() => undefined);
+          throw new Error(saveRes.error || 'Failed to store encrypted vault locally.');
+        }
+      } catch (err) {
+        key.fill(0);
+        throw err;
+      }
       if (vaultKeyRef.current && vaultKeyRef.current.key !== key) {
         vaultKeyRef.current.key.fill(0);
       }
       vaultKeyRef.current = { key, saltBase64 };
+      setPlainOptOut(false);
       setPlainOptOutState(false);
       setVaultEncrypted(true);
       setVaultMode('unlocked');
@@ -3284,6 +3678,9 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
 
   const changeVaultPassword = useCallback(
     async (currentPassword: string, newPassword: string) => {
+      if (pendingLockPersistRef.current) {
+        await pendingLockPersistRef.current.catch(() => undefined);
+      }
       const wasEncrypted = vaultEncryptedRef.current;
       let oldKey: Uint8Array | null = null;
       if (wasEncrypted) {
@@ -3294,11 +3691,21 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
         const stateToEncrypt = privatePinRef.current
           ? await sealPrivateNotesInState(dbRef.current, privatePinRef.current)
           : dbRef.current;
-        const { key, saltBase64 } = await createEncryptedVault(stateToEncrypt, newPassword, {
-          vaultSettings: settingsRef.current,
-          mindMapPrefs: mindMapPrefsRef.current,
-        });
-        await rekeyStoredBlobs(oldKey, key);
+        const { key, saltBase64 } = await deriveVaultKeyMaterial(newPassword);
+        try {
+          await rekeyStoredBlobs(oldKey, key);
+          const saveRes = await saveEncryptedVaultWithKeyAsync(stateToEncrypt, key, saltBase64, {
+            vaultSettings: settingsRef.current,
+            mindMapPrefs: mindMapPrefsRef.current,
+          });
+          if (!saveRes.ok) {
+            await rekeyStoredBlobs(key, oldKey).catch(() => undefined);
+            throw new Error(saveRes.error || 'Failed to store encrypted vault locally.');
+          }
+        } catch (err) {
+          key.fill(0);
+          throw err;
+        }
         if (vaultKeyRef.current && vaultKeyRef.current.key !== key) {
           vaultKeyRef.current.key.fill(0);
         }
@@ -3308,6 +3715,7 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
           oldKey.fill(0);
         }
       }
+      setPlainOptOut(false);
       setPlainOptOutState(false);
       setVaultEncrypted(true);
       setVaultMode('unlocked');
@@ -3329,14 +3737,23 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
 
   const lockVaultNow = useCallback(() => {
     if (!vaultEncryptedRef.current) return;
+    for (const h of preFlushHandlersRef.current) {
+      try {
+        h.fn();
+      } catch {
+        // Ignore pre-flush handler errors
+      }
+    }
     if (pendingPersistTimerRef.current !== null) {
       window.clearTimeout(pendingPersistTimerRef.current);
       pendingPersistTimerRef.current = null;
     }
+    const wasUnlocked = vaultModeRef.current === 'unlocked';
     const activeKey = vaultKeyRef.current;
     vaultKeyRef.current = null;
     const dbSnapshot = dbRef.current;
     const pinToSeal = privatePinRef.current;
+    const cachedSeal = privateSealKeyRef.current;
     const settingsSnapshot = settingsRef.current;
     const prefsSnapshot = mindMapPrefsRef.current;
     const displayThemePrefs = {
@@ -3344,29 +3761,54 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
       accentColorHex: settingsSnapshot.accentColorHex,
     };
 
-    if (activeKey && vaultModeRef.current === 'unlocked') {
-      void (async () => {
-        try {
-          const stateToPersist = pinToSeal
-            ? await sealPrivateNotesInState(dbSnapshot, pinToSeal)
-            : dbSnapshot;
-          const res = await saveEncryptedVaultWithKeyAsync(
-            stateToPersist,
-            activeKey.key,
-            activeKey.saltBase64,
-            {
-              vaultSettings: settingsSnapshot,
-              mindMapPrefs: prefsSnapshot,
-            }
-          );
-          reportStorageWriteResult(res);
-        } finally {
+    const sealedSyncState =
+      wasUnlocked && activeKey && pinToSeal && cachedSeal
+        ? sealPrivateNotesInStateWithKey(
+            dbSnapshot,
+            cachedSeal.key,
+            cachedSeal.saltBase64,
+            cachedSeal.iterations
+          )
+        : null;
+
+    const prevLock = pendingLockPersistRef.current;
+    let lockTask: Promise<void> | null = null;
+    lockTask = (async () => {
+      if (prevLock) {
+        await prevLock.catch(() => undefined);
+      }
+      try {
+        if (activeKey && wasUnlocked) {
+          try {
+            const stateToPersist = sealedSyncState
+              ? sealedSyncState
+              : pinToSeal
+                ? await sealPrivateNotesInState(dbSnapshot, pinToSeal)
+                : dbSnapshot;
+            const res = await saveEncryptedVaultWithKeyAsync(
+              stateToPersist,
+              activeKey.key,
+              activeKey.saltBase64,
+              {
+                vaultSettings: settingsSnapshot,
+                mindMapPrefs: prefsSnapshot,
+              }
+            );
+            reportStorageWriteResult(res);
+          } finally {
+            activeKey.key.fill(0);
+          }
+        } else if (activeKey) {
           activeKey.key.fill(0);
         }
-      })();
-    } else if (activeKey) {
-      activeKey.key.fill(0);
-    }
+        await clearPlaintextStorageOnLockAsync(displayThemePrefs);
+      } finally {
+        if (pendingLockPersistRef.current === lockTask) {
+          pendingLockPersistRef.current = null;
+        }
+      }
+    })();
+    pendingLockPersistRef.current = lockTask;
 
     lanE2eePassphraseRef.current = null;
     if (lanE2eeKeyRef.current) {
@@ -3413,8 +3855,6 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
     setCurrentSection('ALL_NOTES');
     setToastMessage(null);
     setVaultMode('locked');
-
-    void clearPlaintextStorageOnLockAsync(displayThemePrefs);
   }, [clearPrivateSealKey, commitDb, reportStorageWriteResult]);
 
   // Master Vault inactivity auto-lock timer
@@ -3528,6 +3968,8 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
     lanStatus,
     lanAuthenticated: Boolean(lanToken) || Boolean(getCapacitorLanPlugin()),
     lanLastSyncedAt,
+    lanSyncError,
+    hasPendingLanChanges,
     refreshLanStatus,
     unlockLanClient,
     lockLanClient,

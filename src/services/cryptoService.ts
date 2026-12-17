@@ -320,3 +320,225 @@ export function verifyPasscodeHash(pin: string, storedValue: string): boolean {
   }
 }
 
+const CHUNKED_EXPORT_MAGIC = [0x49, 0x50, 0x45, 0x4e, 0x43, 0x32] as const; // "IPENC2"
+const EXPORT_ENCRYPT_CHUNK_BYTES = 2 * 1024 * 1024;
+const MAX_CHUNKED_HEADER_BYTES = 1024 * 1024;
+
+export interface ChunkedExportHeader {
+  v: 2;
+  app: 'InkPad';
+  alg: 'AES-256-GCM';
+  kdf: 'PBKDF2-SHA256';
+  iterations: number;
+  salt: string;
+  chunkSize: number;
+  chunkCount: number;
+  originalFormat: string;
+  originalFilename: string;
+  originalMimeType: string;
+}
+
+function buildChunkedAad(headerBytes: Uint8Array, chunkIndex: number): Uint8Array {
+  const aad = new Uint8Array(headerBytes.length + 4);
+  aad.set(headerBytes, 0);
+  const view = new DataView(aad.buffer, aad.byteOffset, aad.byteLength);
+  view.setUint32(headerBytes.length, chunkIndex, false);
+  return aad;
+}
+
+export async function encryptExportBlobChunked(
+  blob: Blob,
+  passphrase: string,
+  meta: {
+    originalFormat: string;
+    originalFilename: string;
+    originalMimeType: string;
+  }
+): Promise<Blob> {
+  const saltBytes = randomBytes(16);
+  const saltBase64 = bytesToBase64(saltBytes);
+  const key = await deriveAesKey(passphrase, saltBytes, VAULT_PBKDF2_ITERATIONS);
+  const chunkCount = Math.max(1, Math.ceil(blob.size / EXPORT_ENCRYPT_CHUNK_BYTES));
+  const header: ChunkedExportHeader = {
+    v: 2,
+    app: 'InkPad',
+    alg: 'AES-256-GCM',
+    kdf: 'PBKDF2-SHA256',
+    iterations: VAULT_PBKDF2_ITERATIONS,
+    salt: saltBase64,
+    chunkSize: EXPORT_ENCRYPT_CHUNK_BYTES,
+    chunkCount,
+    originalFormat: meta.originalFormat,
+    originalFilename: meta.originalFilename,
+    originalMimeType: meta.originalMimeType,
+  };
+  const headerBytes = textEncoder.encode(JSON.stringify(header));
+  const prefix = new Uint8Array(10);
+  prefix.set(CHUNKED_EXPORT_MAGIC, 0);
+  new DataView(prefix.buffer).setUint32(6, headerBytes.length, false);
+
+  const blobParts: BlobPart[] = [
+    prefix,
+    headerBytes.buffer.slice(
+      headerBytes.byteOffset,
+      headerBytes.byteOffset + headerBytes.byteLength
+    ) as ArrayBuffer,
+  ];
+
+  try {
+    if (blob.size === 0) {
+      const iv = randomBytes(12);
+      const cipher = gcm(key, iv, buildChunkedAad(headerBytes, 0));
+      const encrypted = cipher.encrypt(new Uint8Array(0));
+      const frameMeta = new Uint8Array(16);
+      new DataView(frameMeta.buffer).setUint32(0, encrypted.length, false);
+      frameMeta.set(iv, 4);
+      blobParts.push(frameMeta);
+      blobParts.push(
+        encrypted.buffer.slice(
+          encrypted.byteOffset,
+          encrypted.byteOffset + encrypted.byteLength
+        ) as ArrayBuffer
+      );
+    } else {
+      let chunkIndex = 0;
+      for (let offset = 0; offset < blob.size; offset += EXPORT_ENCRYPT_CHUNK_BYTES) {
+        const plainChunk = new Uint8Array(
+          await blob.slice(offset, offset + EXPORT_ENCRYPT_CHUNK_BYTES).arrayBuffer()
+        );
+        const iv = randomBytes(12);
+        const cipher = gcm(key, iv, buildChunkedAad(headerBytes, chunkIndex));
+        const encrypted = cipher.encrypt(plainChunk);
+        const frameMeta = new Uint8Array(16);
+        new DataView(frameMeta.buffer).setUint32(0, encrypted.length, false);
+        frameMeta.set(iv, 4);
+        blobParts.push(frameMeta);
+        blobParts.push(
+          encrypted.buffer.slice(
+            encrypted.byteOffset,
+            encrypted.byteOffset + encrypted.byteLength
+          ) as ArrayBuffer
+        );
+        chunkIndex++;
+      }
+    }
+    return new Blob(blobParts, { type: 'application/octet-stream' });
+  } finally {
+    key.fill(0);
+  }
+}
+
+export async function inspectChunkedExportHeader(
+  file: Blob
+): Promise<{ header: ChunkedExportHeader; dataOffset: number; headerBytes: Uint8Array } | null> {
+  if (file.size < 10) return null;
+  const prefix = new Uint8Array(await file.slice(0, 10).arrayBuffer());
+  for (let i = 0; i < CHUNKED_EXPORT_MAGIC.length; i++) {
+    if (prefix[i] !== CHUNKED_EXPORT_MAGIC[i]) return null;
+  }
+  const headerLen = new DataView(prefix.buffer, prefix.byteOffset, prefix.byteLength).getUint32(
+    6,
+    false
+  );
+  if (headerLen === 0 || headerLen > MAX_CHUNKED_HEADER_BYTES || 10 + headerLen > file.size) {
+    throw new Error('Corrupted encrypted export header.');
+  }
+  const headerBytes = new Uint8Array(await file.slice(10, 10 + headerLen).arrayBuffer());
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(textDecoder.decode(headerBytes));
+  } catch {
+    throw new Error('Corrupted encrypted export header.');
+  }
+  if (!parsed || typeof parsed !== 'object') {
+    throw new Error('Invalid encrypted export header.');
+  }
+  const obj = parsed as Record<string, unknown>;
+  if (
+    obj.v !== 2 ||
+    obj.app !== 'InkPad' ||
+    obj.alg !== 'AES-256-GCM' ||
+    obj.kdf !== 'PBKDF2-SHA256' ||
+    typeof obj.iterations !== 'number' ||
+    !Number.isFinite(obj.iterations) ||
+    obj.iterations < 10000 ||
+    typeof obj.salt !== 'string' ||
+    !obj.salt ||
+    typeof obj.chunkCount !== 'number' ||
+    !Number.isInteger(obj.chunkCount) ||
+    obj.chunkCount < 1 ||
+    typeof obj.originalFormat !== 'string' ||
+    typeof obj.originalFilename !== 'string' ||
+    typeof obj.originalMimeType !== 'string'
+  ) {
+    throw new Error('Unsupported encrypted export header.');
+  }
+  return {
+    header: parsed as ChunkedExportHeader,
+    dataOffset: 10 + headerLen,
+    headerBytes,
+  };
+}
+
+export async function decryptExportBlobChunked(
+  file: Blob,
+  passphrase: string
+): Promise<{ blob: Blob; header: ChunkedExportHeader }> {
+  const inspected = await inspectChunkedExportHeader(file);
+  if (!inspected) {
+    throw new Error('Not a chunked InkPad encrypted export.');
+  }
+  const { header, dataOffset, headerBytes } = inspected;
+  const saltBytes = base64ToBytes(header.salt);
+  const key = await deriveAesKey(passphrase, saltBytes, header.iterations);
+  const decryptedParts: BlobPart[] = [];
+  let offset = dataOffset;
+
+  try {
+    for (let i = 0; i < header.chunkCount; i++) {
+      if (offset + 16 > file.size) {
+        throw new Error('Encrypted file is truncated or corrupted.');
+      }
+      const frameMeta = new Uint8Array(await file.slice(offset, offset + 16).arrayBuffer());
+      const cipherLen = new DataView(
+        frameMeta.buffer,
+        frameMeta.byteOffset,
+        frameMeta.byteLength
+      ).getUint32(0, false);
+      const iv = frameMeta.subarray(4, 16);
+      if (cipherLen < 16 || cipherLen > EXPORT_ENCRYPT_CHUNK_BYTES + 1024 || offset + 16 + cipherLen > file.size) {
+        throw new Error('Encrypted file chunk is corrupted.');
+      }
+      const cipherBytes = new Uint8Array(
+        await file.slice(offset + 16, offset + 16 + cipherLen).arrayBuffer()
+      );
+      let plainChunk: Uint8Array;
+      try {
+        const cipher = gcm(key, iv, buildChunkedAad(headerBytes, i));
+        plainChunk = cipher.decrypt(cipherBytes);
+      } catch {
+        throw new Error('Incorrect export password.');
+      }
+      decryptedParts.push(
+        plainChunk.buffer.slice(
+          plainChunk.byteOffset,
+          plainChunk.byteOffset + plainChunk.byteLength
+        ) as ArrayBuffer
+      );
+      offset += 16 + cipherLen;
+    }
+
+    if (offset !== file.size) {
+      throw new Error('Encrypted file contains unexpected trailing data.');
+    }
+
+    return {
+      blob: new Blob(decryptedParts, {
+        type: header.originalMimeType || 'application/octet-stream',
+      }),
+      header,
+    };
+  } finally {
+    key.fill(0);
+  }
+}

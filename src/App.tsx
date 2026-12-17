@@ -375,7 +375,7 @@ function AppShell() {
   }
 
   return (
-    <div className="flex h-screen h-dvh overflow-hidden bg-[#F8F6FC] dark:bg-[#0F0C1B] text-[#1C1833] dark:text-[#F0EBF9]">
+    <div className="app-safe-shell flex h-screen h-dvh w-full overflow-hidden bg-[#F8F6FC] dark:bg-[#0F0C1B] text-[#1C1833] dark:text-[#F0EBF9]">
       <Sidebar
         mobileOpen={mobileDrawerOpen}
         onCloseMobile={() => setMobileDrawerOpen(false)}
@@ -408,7 +408,7 @@ function AppShell() {
         <div
           role="status"
           aria-live="polite"
-          className="fixed bottom-5 right-5 z-50 flex items-center gap-3 rounded-xl border border-[#362F4A] bg-[#1C1833] dark:bg-[#282046] px-4 py-3 text-sm font-medium text-white shadow-lg"
+          className="safe-pos-toast fixed z-50 flex items-center gap-3 rounded-xl border border-[#362F4A] bg-[#1C1833] dark:bg-[#282046] px-4 py-3 text-sm font-medium text-white shadow-lg"
         >
           <span>{toastMessage}</span>
           <button

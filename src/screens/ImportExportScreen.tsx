@@ -11,17 +11,25 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import { useNotes } from '../context/NotesContext';
+import { PrivateSafeUnlockRequiredError, useNotes } from '../context/NotesContext';
 import { ExportModal } from '../components/ExportModal';
 import { PrivateSafeAuthDialog } from '../components/PrivateSafeAuthDialog';
 import {
   base64ToBytes,
+  ChunkedExportHeader,
   decryptEncryptedExport,
+  decryptExportBlobChunked,
   EncryptedExportEnvelope,
+  inspectChunkedExportHeader,
   isEncryptedExportEnvelope,
+  verifyPasscodeHash,
 } from '../services/cryptoService';
 import { deliverExportBlob, executeExport } from '../services/exportService';
 import { Note } from '../types/models';
+
+type PendingDecryptTarget =
+  | { kind: 'envelope'; envelope: EncryptedExportEnvelope }
+  | { kind: 'chunked'; file: File; header: ChunkedExportHeader };
 
 interface ImportExportScreenProps {
   onOpenDrawer: () => void;
@@ -61,12 +69,16 @@ export function ImportExportScreen({ onOpenDrawer }: ImportExportScreenProps) {
   const [showBackupPass, setShowBackupPass] = useState(false);
   const [backupPassError, setBackupPassError] = useState<string | null>(null);
 
-  const [pendingDecryptEnvelope, setPendingDecryptEnvelope] =
-    useState<EncryptedExportEnvelope | null>(null);
+  const [pendingDecryptTarget, setPendingDecryptTarget] =
+    useState<PendingDecryptTarget | null>(null);
   const [decryptPassword, setDecryptPassword] = useState('');
   const [showDecryptPass, setShowDecryptPass] = useState(false);
   const [decryptBusy, setDecryptBusy] = useState(false);
   const [decryptError, setDecryptError] = useState<string | null>(null);
+  const [pendingPrivateRestore, setPendingPrivateRestore] = useState<{
+    jsonText: string;
+    requiredPasscodeHash?: string;
+  } | null>(null);
 
   const exportableNotes = React.useMemo(
     () => [
@@ -82,8 +94,12 @@ export function ImportExportScreen({ onOpenDrawer }: ImportExportScreenProps) {
 
   useEffect(() => {
     return registerBackHandler(() => {
-      if (pendingDecryptEnvelope) {
-        setPendingDecryptEnvelope(null);
+      if (pendingPrivateRestore) {
+        setPendingPrivateRestore(null);
+        return true;
+      }
+      if (pendingDecryptTarget) {
+        setPendingDecryptTarget(null);
         return true;
       }
       if (showEncryptBackupModal) {
@@ -106,17 +122,47 @@ export function ImportExportScreen({ onOpenDrawer }: ImportExportScreenProps) {
     });
   }, [
     registerBackHandler,
-    pendingDecryptEnvelope,
+    pendingPrivateRestore,
+    pendingDecryptTarget,
     showEncryptBackupModal,
     showBackupAuthDialog,
     showCenterAuthDialog,
     showExportModal,
   ]);
 
+  const tryRestoreJsonWithPrivatePrompt = (jsonText: string) => {
+    try {
+      restoreFullBackupJson(jsonText);
+    } catch (err) {
+      if (err instanceof PrivateSafeUnlockRequiredError) {
+        setPendingPrivateRestore({
+          jsonText,
+          requiredPasscodeHash: err.requiredPasscodeHash,
+        });
+        emitToast('Unlock PrivateSafe to restore private notes safely');
+        return;
+      }
+      throw err;
+    }
+  };
+
   const handleRestoreBackup = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
     try {
+      const chunked = await inspectChunkedExportHeader(file);
+      if (chunked) {
+        setDecryptPassword('');
+        setShowDecryptPass(false);
+        setDecryptError(null);
+        setPendingDecryptTarget({
+          kind: 'chunked',
+          file,
+          header: chunked.header,
+        });
+        return;
+      }
+
       const text = await file.text();
       let parsed: unknown = null;
       try {
@@ -128,13 +174,13 @@ export function ImportExportScreen({ onOpenDrawer }: ImportExportScreenProps) {
         setDecryptPassword('');
         setShowDecryptPass(false);
         setDecryptError(null);
-        setPendingDecryptEnvelope(parsed);
+        setPendingDecryptTarget({ kind: 'envelope', envelope: parsed });
         return;
       }
-      restoreFullBackupJson(text);
+      tryRestoreJsonWithPrivatePrompt(text);
     } catch (err) {
       const msg = err instanceof Error ? err.message.trim() : '';
-      emitToast(msg || 'Invalid JSON backup file');
+      emitToast(msg || 'Invalid backup or encrypted file');
     } finally {
       e.target.value = '';
     }
@@ -142,7 +188,7 @@ export function ImportExportScreen({ onOpenDrawer }: ImportExportScreenProps) {
 
   const handleDecryptSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!pendingDecryptEnvelope) return;
+    if (!pendingDecryptTarget) return;
     if (!decryptPassword) {
       setDecryptError('Please enter the export password.');
       return;
@@ -150,41 +196,58 @@ export function ImportExportScreen({ onOpenDrawer }: ImportExportScreenProps) {
     setDecryptBusy(true);
     setDecryptError(null);
     try {
-      const plaintext = await decryptEncryptedExport(
-        pendingDecryptEnvelope,
-        decryptPassword
-      );
-      if (pendingDecryptEnvelope.originalFormat === 'JSON') {
-        restoreFullBackupJson(plaintext);
+      if (pendingDecryptTarget.kind === 'chunked') {
+        const { blob, header } = await decryptExportBlobChunked(
+          pendingDecryptTarget.file,
+          decryptPassword
+        );
+        if (header.originalFormat === 'JSON') {
+          const plaintext = await blob.text();
+          tryRestoreJsonWithPrivatePrompt(plaintext);
+        } else {
+          const res = await deliverExportBlob(
+            blob,
+            header.originalFilename || 'InkPad_Unlocked',
+            header.originalMimeType || 'application/octet-stream'
+          );
+          emitToast(
+            res.location
+              ? `Decrypted and saved ${res.filename} to ${res.location}`
+              : `Decrypted ${res.filename}`
+          );
+        }
       } else {
-        const blobPart: BlobPart =
-          pendingDecryptEnvelope.encoding === 'base64'
-            ? (() => {
-                const bytes = base64ToBytes(plaintext);
-                return bytes.buffer.slice(
-                  bytes.byteOffset,
-                  bytes.byteOffset + bytes.byteLength
-                ) as ArrayBuffer;
-              })()
-            : plaintext;
-        const blob = new Blob([blobPart], {
-          type:
-            pendingDecryptEnvelope.originalMimeType ||
-            'application/octet-stream',
-        });
-        const res = await deliverExportBlob(
-          blob,
-          pendingDecryptEnvelope.originalFilename || 'InkPad_Unlocked',
-          pendingDecryptEnvelope.originalMimeType ||
-            'application/octet-stream'
-        );
-        emitToast(
-          res.location
-            ? `Decrypted and saved ${res.filename} to ${res.location}`
-            : `Decrypted ${res.filename}`
-        );
+        const env = pendingDecryptTarget.envelope;
+        const plaintext = await decryptEncryptedExport(env, decryptPassword);
+        if (env.originalFormat === 'JSON') {
+          tryRestoreJsonWithPrivatePrompt(plaintext);
+        } else {
+          const blobPart: BlobPart =
+            env.encoding === 'base64'
+              ? (() => {
+                  const bytes = base64ToBytes(plaintext);
+                  return bytes.buffer.slice(
+                    bytes.byteOffset,
+                    bytes.byteOffset + bytes.byteLength
+                  ) as ArrayBuffer;
+                })()
+              : plaintext;
+          const blob = new Blob([blobPart], {
+            type: env.originalMimeType || 'application/octet-stream',
+          });
+          const res = await deliverExportBlob(
+            blob,
+            env.originalFilename || 'InkPad_Unlocked',
+            env.originalMimeType || 'application/octet-stream'
+          );
+          emitToast(
+            res.location
+              ? `Decrypted and saved ${res.filename} to ${res.location}`
+              : `Decrypted ${res.filename}`
+          );
+        }
       }
-      setPendingDecryptEnvelope(null);
+      setPendingDecryptTarget(null);
       setDecryptPassword('');
     } catch (err) {
       setDecryptError(
@@ -431,7 +494,7 @@ export function ImportExportScreen({ onOpenDrawer }: ImportExportScreenProps) {
                 <input
                   ref={backupInputRef}
                   type="file"
-                  accept=".json,.enc.json"
+                  accept=".json,.enc.json,.inkpad.enc,.enc"
                   onChange={handleRestoreBackup}
                   className="hidden"
                 />
@@ -451,7 +514,7 @@ export function ImportExportScreen({ onOpenDrawer }: ImportExportScreenProps) {
           <div className="flex items-start gap-3 rounded-2xl border border-[#E0D7F4] dark:border-[#362F4A] bg-[#EDE7F6]/60 dark:bg-[#231D3A]/60 p-4 text-sm text-[#4A4458] dark:text-[#C8C0DD]">
             <ShieldCheck className="h-5 w-5 text-[#7C4DFF] shrink-0 mt-0.5" />
             <span>
-              All imports, exports, and AES-256-GCM encryption/decryption run 100% locally on your device. Encrypted `.json` and `.enc.json` files can be unlocked anytime with your export password.
+              All imports, exports, and AES-256-GCM encryption/decryption run 100% locally on your device. Encrypted `.json`, `.enc.json`, and `.inkpad.enc` files can be unlocked anytime with your export password.
             </span>
           </div>
         </div>
@@ -606,96 +669,138 @@ export function ImportExportScreen({ onOpenDrawer }: ImportExportScreenProps) {
         </div>
       )}
 
-      {pendingDecryptEnvelope && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-[2px] p-4"
-          onClick={() => !decryptBusy && setPendingDecryptEnvelope(null)}
-        >
+      {pendingDecryptTarget && (() => {
+        const targetMeta =
+          pendingDecryptTarget.kind === 'chunked'
+            ? pendingDecryptTarget.header
+            : pendingDecryptTarget.envelope;
+        return (
           <div
-            className="w-full max-w-md rounded-2xl border border-[#E0D7F4] dark:border-[#362F4A] bg-white dark:bg-[#18132B] p-6 shadow-2xl"
-            onClick={(e) => e.stopPropagation()}
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-[2px] p-4"
+            onClick={() => !decryptBusy && setPendingDecryptTarget(null)}
           >
-            <div className="flex items-center justify-between mb-3">
-              <div className="flex items-center gap-2">
-                <Lock className="h-5 w-5 text-[#7C4DFF]" />
-                <h3 className="font-display text-base font-bold">
-                  Unlock Encrypted File
-                </h3>
-              </div>
-              <button
-                type="button"
-                disabled={decryptBusy}
-                onClick={() => setPendingDecryptEnvelope(null)}
-                className="rounded-lg p-1.5 text-[#4A4458] dark:text-[#C8C0DD] hover:bg-black/5 dark:hover:bg-white/10"
-                aria-label="Close"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-            <p className="text-xs text-[#4A4458] dark:text-[#C8C0DD] mb-4">
-              {pendingDecryptEnvelope.originalFormat === 'JSON'
-                ? 'Enter the password used when exporting this encrypted backup to restore your notes.'
-                : `Enter the export password to unlock and save "${pendingDecryptEnvelope.originalFilename}".`}
-            </p>
-            <form onSubmit={handleDecryptSubmit} className="space-y-3">
-              <div className="relative">
-                <input
-                  type={showDecryptPass ? 'text' : 'password'}
-                  value={decryptPassword}
-                  onChange={(e) => {
-                    setDecryptPassword(e.target.value);
-                    if (decryptError) setDecryptError(null);
-                  }}
-                  autoFocus
-                  placeholder="Enter export password..."
-                  className="w-full rounded-xl border border-[#E0D7F4] dark:border-[#362F4A] bg-[#F8F6FC] dark:bg-[#1E1835] pl-3.5 pr-10 py-2.5 text-sm focus:border-[#7C4DFF] focus:outline-none"
-                />
-                <button
-                  type="button"
-                  onClick={() => setShowDecryptPass((v) => !v)}
-                  className="absolute right-2.5 top-1/2 -translate-y-1/2 rounded p-1 text-[#4A4458] dark:text-[#C8C0DD]"
-                  aria-label={showDecryptPass ? 'Hide password' : 'Show password'}
-                >
-                  {showDecryptPass ? (
-                    <EyeOff className="h-4 w-4" />
-                  ) : (
-                    <Eye className="h-4 w-4" />
-                  )}
-                </button>
-              </div>
-              {decryptError && (
-                <div
-                  role="alert"
-                  className="rounded-xl border border-red-300 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 px-3 py-2 text-xs font-medium text-red-700 dark:text-red-300"
-                >
-                  {decryptError}
+            <div
+              className="w-full max-w-md rounded-2xl border border-[#E0D7F4] dark:border-[#362F4A] bg-white dark:bg-[#18132B] p-6 shadow-2xl"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-center justify-between mb-3">
+                <div className="flex items-center gap-2">
+                  <Lock className="h-5 w-5 text-[#7C4DFF]" />
+                  <h3 className="font-display text-base font-bold">
+                    Unlock Encrypted File
+                  </h3>
                 </div>
-              )}
-              <div className="flex justify-end gap-2 pt-2">
                 <button
                   type="button"
                   disabled={decryptBusy}
-                  onClick={() => setPendingDecryptEnvelope(null)}
-                  className="rounded-xl border border-[#E0D7F4] dark:border-[#362F4A] px-4 py-2 text-xs font-semibold"
+                  onClick={() => setPendingDecryptTarget(null)}
+                  className="rounded-lg p-1.5 text-[#4A4458] dark:text-[#C8C0DD] hover:bg-black/5 dark:hover:bg-white/10"
+                  aria-label="Close"
                 >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  disabled={decryptBusy}
-                  style={{ backgroundColor: accent }}
-                  className="rounded-xl px-4 py-2 text-xs font-semibold text-white hover:opacity-95 disabled:opacity-60"
-                >
-                  {decryptBusy
-                    ? 'Decrypting...'
-                    : pendingDecryptEnvelope.originalFormat === 'JSON'
-                    ? 'Unlock & Restore'
-                    : 'Unlock & Save'}
+                  <X className="h-4 w-4" />
                 </button>
               </div>
-            </form>
+              <p className="text-xs text-[#4A4458] dark:text-[#C8C0DD] mb-4">
+                {targetMeta.originalFormat === 'JSON'
+                  ? 'Enter the password used when exporting this encrypted backup to restore your notes.'
+                  : `Enter the export password to unlock and save "${targetMeta.originalFilename}".`}
+              </p>
+              <form onSubmit={handleDecryptSubmit} className="space-y-3">
+                <div className="relative">
+                  <input
+                    type={showDecryptPass ? 'text' : 'password'}
+                    value={decryptPassword}
+                    onChange={(e) => {
+                      setDecryptPassword(e.target.value);
+                      if (decryptError) setDecryptError(null);
+                    }}
+                    autoFocus
+                    placeholder="Enter export password..."
+                    className="w-full rounded-xl border border-[#E0D7F4] dark:border-[#362F4A] bg-[#F8F6FC] dark:bg-[#1E1835] pl-3.5 pr-10 py-2.5 text-sm focus:border-[#7C4DFF] focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowDecryptPass((v) => !v)}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 rounded p-1 text-[#4A4458] dark:text-[#C8C0DD]"
+                    aria-label={showDecryptPass ? 'Hide password' : 'Show password'}
+                  >
+                    {showDecryptPass ? (
+                      <EyeOff className="h-4 w-4" />
+                    ) : (
+                      <Eye className="h-4 w-4" />
+                    )}
+                  </button>
+                </div>
+                {decryptError && (
+                  <div
+                    role="alert"
+                    className="rounded-xl border border-red-300 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 px-3 py-2 text-xs font-medium text-red-700 dark:text-red-300"
+                  >
+                    {decryptError}
+                  </div>
+                )}
+                <div className="flex justify-end gap-2 pt-2">
+                  <button
+                    type="button"
+                    disabled={decryptBusy}
+                    onClick={() => setPendingDecryptTarget(null)}
+                    className="rounded-xl border border-[#E0D7F4] dark:border-[#362F4A] px-4 py-2 text-xs font-semibold"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={decryptBusy}
+                    style={{ backgroundColor: accent }}
+                    className="rounded-xl px-4 py-2 text-xs font-semibold text-white hover:opacity-95 disabled:opacity-60"
+                  >
+                    {decryptBusy
+                      ? 'Decrypting...'
+                      : targetMeta.originalFormat === 'JSON'
+                      ? 'Unlock & Restore'
+                      : 'Unlock & Save'}
+                  </button>
+                </div>
+              </form>
+            </div>
           </div>
-        </div>
+        );
+      })()}
+
+      {pendingPrivateRestore && (
+        <PrivateSafeAuthDialog
+          isSetPasscodeMode={false}
+          onConfirm={(pin) => {
+            if (settings.privateSafePasscode) {
+              const ok = unlockPrivateSafe(pin);
+              if (!ok) return false;
+            } else if (pendingPrivateRestore.requiredPasscodeHash) {
+              const matches = verifyPasscodeHash(
+                pin,
+                pendingPrivateRestore.requiredPasscodeHash
+              );
+              if (!matches) {
+                emitToast('Incorrect PrivateSafe passcode for backup');
+                return false;
+              }
+              if (isLanClient) {
+                emitToast('PrivateSafe passcode must be set on the host device');
+                return false;
+              }
+              setPrivateSafePasscode(pin);
+            }
+            const jsonText = pendingPrivateRestore.jsonText;
+            setPendingPrivateRestore(null);
+            try {
+              restoreFullBackupJson(jsonText);
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : '';
+              emitToast(msg || 'Failed to restore backup');
+            }
+            return true;
+          }}
+          onDismiss={() => setPendingPrivateRestore(null)}
+        />
       )}
     </div>
   );

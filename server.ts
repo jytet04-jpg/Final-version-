@@ -67,6 +67,8 @@ const RUNTIME_DIR = path.resolve(process.cwd(), '.inkpad-runtime');
 const LAN_STATE_FILE = path.join(RUNTIME_DIR, 'lan-state.json');
 const LAN_BLOBS_DIR = path.join(RUNTIME_DIR, 'lan-blobs');
 const LAN_BLOB_ID_REGEX = /^[a-zA-Z0-9_-]{8,128}$/;
+const LAN_BLOB_PRUNE_GRACE_MS = 60 * 1000;
+const MAX_PRUNE_ACTIVE_BLOB_IDS = 50000;
 
 // Server-side secret signing fallback (in-memory only, never persisted)
 const SESSION_SIGNING_SECRET =
@@ -232,6 +234,54 @@ function clearLanBlobsCache(): void {
   } catch {
     // Ignore cleanup errors
   }
+}
+
+async function handlePruneLanBlobs(req: Request, res: Response): Promise<void> {
+  const rawList = req.body?.activeBlobIds;
+  if (!Array.isArray(rawList) || rawList.length > MAX_PRUNE_ACTIVE_BLOB_IDS) {
+    res.status(400).json({ error: 'Invalid activeBlobIds list' });
+    return;
+  }
+  const activeSet = new Set<string>();
+  for (const item of rawList) {
+    if (typeof item === 'string' && LAN_BLOB_ID_REGEX.test(item)) {
+      activeSet.add(item);
+    }
+  }
+  ensureRuntimeDirs();
+  let deleted = 0;
+  const now = Date.now();
+  try {
+    const entries = await fs.promises.readdir(LAN_BLOBS_DIR);
+    for (const entry of entries) {
+      const target = path.resolve(LAN_BLOBS_DIR, entry);
+      if (!target.startsWith(LAN_BLOBS_DIR + path.sep)) continue;
+      if (LAN_BLOB_ID_REGEX.test(entry)) {
+        if (activeSet.has(entry)) continue;
+        try {
+          const stat = await fs.promises.stat(target);
+          if (stat.isFile() && now - stat.mtimeMs > LAN_BLOB_PRUNE_GRACE_MS) {
+            await fs.promises.rm(target, { force: true });
+            deleted += 1;
+          }
+        } catch {
+          // Ignore single-file stat/remove race
+        }
+      } else if (entry.endsWith('.tmp')) {
+        try {
+          const stat = await fs.promises.stat(target);
+          if (stat.isFile() && now - stat.mtimeMs > 10 * 60 * 1000) {
+            await fs.promises.rm(target, { force: true });
+          }
+        } catch {
+          // Ignore
+        }
+      }
+    }
+  } catch {
+    // Ignore directory read errors
+  }
+  res.json({ ok: true, deleted });
 }
 
 function persistLanState(): void {
@@ -1099,6 +1149,10 @@ async function bootstrap(): Promise<void> {
     workspaceVersion += 1;
     persistLanState();
     res.json({ ok: true, version: workspaceVersion });
+  });
+
+  primaryApp.post('/api/lan/blobs/prune', requireHostAuth, (req, res) => {
+    void handlePruneLanBlobs(req, res);
   });
 
   primaryApp.get('/api/lan/blobs/:id', requireLanAuth, (req, res) => {

@@ -176,6 +176,8 @@ export function dataUrlToBytes(
   }
 }
 
+const MAX_INLINE_DATA_FALLBACK_BYTES = 256 * 1024;
+
 export async function saveAttachmentBlob(
   input: Blob | Uint8Array,
   mimeType: string,
@@ -185,6 +187,11 @@ export async function saveAttachmentBlob(
   const cleanMime = (mimeType || 'application/octet-stream').trim();
 
   if (!isIndexedDbAvailable()) {
+    if (bytes.byteLength > MAX_INLINE_DATA_FALLBACK_BYTES) {
+      throw new Error(
+        'Device attachment storage is unavailable for large files.'
+      );
+    }
     return `data:${cleanMime};base64,${bytesToBase64(bytes)}`;
   }
 
@@ -214,6 +221,11 @@ export async function saveAttachmentBlob(
     setMemoryCacheEntry(blobId, cleanMime, bytes);
     return `${INKPAD_BLOB_PREFIX}${blobId}`;
   } catch {
+    if (bytes.byteLength > MAX_INLINE_DATA_FALLBACK_BYTES) {
+      throw new Error(
+        'Failed to store attachment: device storage limit reached or unavailable.'
+      );
+    }
     return `data:${cleanMime};base64,${bytesToBase64(bytes)}`;
   }
 }
@@ -361,39 +373,81 @@ export async function rekeyStoredBlobs(
   if (!isIndexedDbAvailable()) return;
   await enqueueStorageWrite(async () => {
     const keys = await idbBlobKeys();
-    for (const key of keys) {
-      const record = await idbBlobGet<StoredBlobRecord>(key);
-      if (!record || !record.data) continue;
-      let plainBytes: Uint8Array;
-      const storedBytes = new Uint8Array(record.data);
-      if (record.encrypted) {
-        if (!oldKey || !record.iv) continue;
-        try {
-          plainBytes = decryptBytesWithKey(storedBytes, record.iv, oldKey);
-        } catch {
-          continue;
-        }
-      } else {
-        plainBytes = storedBytes;
-      }
+    const rekeyedKeys: string[] = [];
 
-      if (newKey) {
-        const { iv, ciphertext } = encryptBytesWithKey(plainBytes, newKey);
-        await idbBlobSet<StoredBlobRecord>(key, {
-          v: 1,
-          encrypted: true,
-          mimeType: record.mimeType || 'application/octet-stream',
-          data: toArrayBuffer(ciphertext),
-          iv,
-        });
-      } else {
-        await idbBlobSet<StoredBlobRecord>(key, {
-          v: 1,
-          encrypted: false,
-          mimeType: record.mimeType || 'application/octet-stream',
-          data: toArrayBuffer(plainBytes),
-        });
+    try {
+      for (const key of keys) {
+        const record = await idbBlobGet<StoredBlobRecord>(key);
+        if (!record || !record.data) continue;
+        let plainBytes: Uint8Array;
+        const storedBytes = new Uint8Array(record.data);
+        if (record.encrypted) {
+          if (!oldKey || !record.iv) continue;
+          try {
+            plainBytes = decryptBytesWithKey(storedBytes, record.iv, oldKey);
+          } catch {
+            continue;
+          }
+        } else {
+          plainBytes = storedBytes;
+        }
+
+        if (newKey) {
+          const { iv, ciphertext } = encryptBytesWithKey(plainBytes, newKey);
+          await idbBlobSet<StoredBlobRecord>(key, {
+            v: 1,
+            encrypted: true,
+            mimeType: record.mimeType || 'application/octet-stream',
+            data: toArrayBuffer(ciphertext),
+            iv,
+          });
+        } else {
+          await idbBlobSet<StoredBlobRecord>(key, {
+            v: 1,
+            encrypted: false,
+            mimeType: record.mimeType || 'application/octet-stream',
+            data: toArrayBuffer(plainBytes),
+          });
+        }
+        rekeyedKeys.push(key);
       }
+    } catch (err) {
+      for (let i = rekeyedKeys.length - 1; i >= 0; i--) {
+        const key = rekeyedKeys[i];
+        try {
+          const record = await idbBlobGet<StoredBlobRecord>(key);
+          if (!record || !record.data) continue;
+          const storedBytes = new Uint8Array(record.data);
+          let plainBytes: Uint8Array;
+          if (record.encrypted) {
+            if (!newKey || !record.iv) continue;
+            plainBytes = decryptBytesWithKey(storedBytes, record.iv, newKey);
+          } else {
+            plainBytes = storedBytes;
+          }
+
+          if (oldKey) {
+            const { iv, ciphertext } = encryptBytesWithKey(plainBytes, oldKey);
+            await idbBlobSet<StoredBlobRecord>(key, {
+              v: 1,
+              encrypted: true,
+              mimeType: record.mimeType || 'application/octet-stream',
+              data: toArrayBuffer(ciphertext),
+              iv,
+            });
+          } else {
+            await idbBlobSet<StoredBlobRecord>(key, {
+              v: 1,
+              encrypted: false,
+              mimeType: record.mimeType || 'application/octet-stream',
+              data: toArrayBuffer(plainBytes),
+            });
+          }
+        } catch {
+          // Best-effort rollback per blob
+        }
+      }
+      throw err;
     }
   });
 }

@@ -9,6 +9,7 @@ import {
   Circle,
   Code2,
   Edit3,
+  Expand,
   FileText,
   Folder,
   FolderPlus,
@@ -29,6 +30,7 @@ import {
   RotateCcw,
   ScanText,
   Search,
+  Shrink,
   Sparkles,
   Square,
   Table,
@@ -305,6 +307,7 @@ export function MindMapScreen({
   const [draggingNodeId, setDraggingNodeId] = useState<string | null>(null);
   const [isInteracting, setIsInteracting] = useState(false);
   const [removingNodeIds, setRemovingNodeIds] = useState<Set<string>>(() => new Set());
+  const [isFocusMode, setIsFocusMode] = useState(false);
 
   // Interactive Connect / Link mode
   const [isConnectMode, setIsConnectMode] = useState(false);
@@ -395,6 +398,10 @@ export function MindMapScreen({
         setSelectedNodeId(null);
         return true;
       }
+      if (isFocusMode) {
+        setIsFocusMode(false);
+        return true;
+      }
       return false;
     });
   }, [
@@ -404,6 +411,7 @@ export function MindMapScreen({
     quickBranchModalOpen,
     isConnectMode,
     selectedNodeId,
+    isFocusMode,
   ]);
 
   const hasAnyData = rawNotes.length > 0 || allNotebooks.length > 0;
@@ -1289,32 +1297,51 @@ export function MindMapScreen({
 
   const hasCustomOffsets = Object.keys(nodeOffsets).length > 0;
 
+  const enterFocusMode = useCallback(() => {
+    setFolderFilterOpen(false);
+    setIsFocusMode(true);
+  }, []);
+
   return (
     <div className="flex h-full flex-col overflow-hidden">
-      {/* Top Workspace Toolbar */}
-      <header className="z-20 flex flex-wrap items-center justify-between gap-2.5 border-b border-[#E0D7F4] dark:border-[#362F4A] bg-white dark:bg-[#18132B] px-4 sm:px-6 py-3">
-        <div className="flex items-center gap-3 min-w-0">
-          <button
-            type="button"
-            onClick={onOpenDrawer}
-            className="lg:hidden rounded-xl p-2 hover:bg-black/5 dark:hover:bg-white/10"
-            aria-label="Open navigation"
-          >
-            <Menu className="h-5 w-5" />
-          </button>
-          <div className="flex items-center gap-2">
-            <Network className="h-5 w-5 text-[#7C4DFF]" />
-            <h1 className="font-display text-lg font-bold whitespace-nowrap">Mind Map</h1>
-          </div>
-          {hasAnyData && (
-            <span className="hidden xl:inline text-xs text-[#4A4458] dark:text-[#C8C0DD] tabular-nums whitespace-nowrap">
-              · {rawNotes.length} {rawNotes.length === 1 ? 'note' : 'notes'} · {allNotebooks.length}{' '}
-              {allNotebooks.length === 1 ? 'branch' : 'branches'}
-            </span>
-          )}
-        </div>
+      {/* Top Workspace Toolbar (hidden in Focus / Full View mode) */}
+      {!isFocusMode && (
+        <header className="z-20 flex flex-wrap items-center justify-between gap-2.5 border-b border-[#E0D7F4] dark:border-[#362F4A] bg-white dark:bg-[#18132B] px-4 sm:px-6 py-3">
+          <div className="flex w-full md:w-auto items-center justify-between gap-3 min-w-0">
+            <div className="flex items-center gap-3 min-w-0">
+              <button
+                type="button"
+                onClick={onOpenDrawer}
+                className="lg:hidden rounded-xl p-2 hover:bg-black/5 dark:hover:bg-white/10"
+                aria-label="Open navigation"
+              >
+                <Menu className="h-5 w-5" />
+              </button>
+              <div className="flex items-center gap-2">
+                <Network className="h-5 w-5 text-[#7C4DFF]" />
+                <h1 className="font-display text-lg font-bold whitespace-nowrap">Mind Map</h1>
+              </div>
+              {hasAnyData && (
+                <span className="hidden xl:inline text-xs text-[#4A4458] dark:text-[#C8C0DD] tabular-nums whitespace-nowrap">
+                  · {rawNotes.length} {rawNotes.length === 1 ? 'note' : 'notes'} · {allNotebooks.length}{' '}
+                  {allNotebooks.length === 1 ? 'branch' : 'branches'}
+                </span>
+              )}
+            </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={enterFocusMode}
+              className="md:hidden flex items-center gap-1.5 rounded-lg border border-[#E0D7F4] dark:border-[#362F4A] bg-[#F8F6FC] dark:bg-[#1E1835] px-2.5 py-1.5 text-xs font-semibold text-[#1C1833] dark:text-[#F0EBF9] hover:bg-[#EDE7F6] dark:hover:bg-[#282046] whitespace-nowrap shrink-0"
+              title="Hide toolbars for a full-screen mind map view"
+              aria-label="Hide toolbars and expand mind map"
+            >
+              <Expand className="h-3.5 w-3.5 text-[#7C4DFF]" />
+              <span>Full View</span>
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
           {/* Search filter */}
           <div className="relative w-36 sm:w-48">
             <Search className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-[#4A4458] dark:text-[#C8C0DD]" />
@@ -1506,8 +1533,21 @@ export function MindMapScreen({
             <Plus className="h-3.5 w-3.5" />
             <span>Add Note</span>
           </button>
+
+          {/* Focus / Full View toggle (desktop/tablet) */}
+          <button
+            type="button"
+            onClick={enterFocusMode}
+            className="hidden md:flex items-center gap-1.5 rounded-lg border border-[#E0D7F4] dark:border-[#362F4A] bg-[#F8F6FC] dark:bg-[#1E1835] px-2.5 py-1.5 text-xs font-semibold text-[#1C1833] dark:text-[#F0EBF9] hover:bg-[#EDE7F6] dark:hover:bg-[#282046] whitespace-nowrap shrink-0"
+            title="Hide toolbars for a full-screen mind map view"
+            aria-label="Hide toolbars and expand mind map"
+          >
+            <Expand className="h-3.5 w-3.5 text-[#7C4DFF]" />
+            <span>Full View</span>
+          </button>
         </div>
       </header>
+      )}
 
       {/* Main Split Layer Wrapper: Layer 1 (Interactive Canvas) + Layer 2 (Overlays) */}
       <div className="relative flex-1 overflow-hidden">
@@ -2134,15 +2174,33 @@ export function MindMapScreen({
             </div>
           )}
 
+          {/* Focus Mode Restore Button */}
+          {isFocusMode && (
+            <button
+              type="button"
+              onClick={() => setIsFocusMode(false)}
+              className={`safe-pos-top-right pointer-events-auto absolute z-30 flex min-h-[44px] items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-semibold shadow-lg backdrop-blur-md transition-transform active:scale-95 whitespace-nowrap shrink-0 ${
+                useDarkCanvas
+                  ? 'border-[#2D3748] bg-[#141B29]/88 text-[#F1F5F9] hover:bg-[#1E293B]'
+                  : 'border-[#E0D7F4] bg-white/92 text-[#1C1833] hover:bg-[#F3EEF9]'
+              }`}
+              title="Show toolbars and controls"
+              aria-label="Show toolbars and controls"
+            >
+              <Shrink className="h-4 w-4 text-[#7C4DFF]" />
+              <span>Show UI</span>
+            </button>
+          )}
+
           {/* Folder Visibility Checklist Popover */}
-          {folderFilterOpen && folderFilterItems.length > 0 && (
+          {!isFocusMode && folderFilterOpen && folderFilterItems.length > 0 && (
             <>
               <div
                 className="pointer-events-auto fixed inset-0 z-30"
                 onClick={() => setFolderFilterOpen(false)}
               />
               <div
-                className={`pointer-events-auto absolute right-3 top-3 sm:right-6 sm:top-4 z-40 w-80 max-w-[calc(100vw-1.5rem)] rounded-2xl border p-3.5 shadow-2xl ${
+                className={`safe-pos-top-right pointer-events-auto absolute z-40 w-80 max-w-[calc(100vw-1.5rem)] rounded-2xl border p-3.5 shadow-2xl ${
                   useDarkCanvas
                     ? 'border-[#2D3748] bg-[#141B29]/95 text-[#F1F5F9]'
                     : 'border-[#E0D7F4] bg-white/95 text-[#1C1833]'
@@ -2279,9 +2337,9 @@ export function MindMapScreen({
           )}
 
           {/* Bottom-Left Canvas Zoom & Tree Controls */}
-          {hasAnyData && (
+          {!isFocusMode && hasAnyData && (
             <div
-              className={`pointer-events-auto absolute bottom-3 left-3 sm:bottom-4 sm:left-4 max-w-[calc(100vw-1.5rem)] flex flex-wrap items-center gap-1 rounded-xl border p-1 sm:p-1.5 shadow-lg ${
+              className={`safe-pos-bottom-left pointer-events-auto absolute max-w-[calc(100vw-1.5rem)] flex flex-wrap items-center gap-1 rounded-xl border p-1 sm:p-1.5 shadow-lg ${
                 useDarkCanvas
                   ? 'border-[#2D3748] bg-[#141B29]/95 text-[#E2E8F0]'
                   : 'border-[#E0D7F4] bg-white/95 text-[#1C1833]'
@@ -2364,7 +2422,11 @@ export function MindMapScreen({
           {/* Bottom-Right Selected Node Inspector */}
           {selectedNode && hasAnyData && (
             <div
-              className={`pointer-events-auto absolute bottom-16 left-3 right-3 sm:left-auto sm:bottom-4 sm:right-4 sm:w-80 max-h-[55vh] overflow-y-auto rounded-2xl border p-4 shadow-xl ${
+              className={`pointer-events-auto absolute sm:w-80 max-h-[55vh] overflow-y-auto rounded-2xl border p-4 shadow-xl ${
+                isFocusMode
+                  ? 'safe-mindmap-inspector-focus'
+                  : 'safe-mindmap-inspector'
+              } ${
                 useDarkCanvas
                   ? 'border-[#2D3748] bg-[#141B29]/95 text-[#F1F5F9]'
                   : 'border-[#E0D7F4] bg-white/95 text-[#1C1833]'

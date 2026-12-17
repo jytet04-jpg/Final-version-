@@ -51,10 +51,12 @@ import java.util.Collections;
 import java.util.Date;
 import java.util.Enumeration;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.TimeZone;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
@@ -83,6 +85,7 @@ public class LocalNetworkPlugin extends Plugin {
     private static final int MAX_LOGIN_ATTEMPTS = 5;
     private static final int PBKDF2_ITERATIONS = 65536;
     private static final int STREAM_BUFFER_BYTES = 65536;
+    private static final long LAN_BLOB_PRUNE_GRACE_MS = 60L * 1000L;
 
     private final SecureRandom secureRandom = new SecureRandom();
     private final Object stateLock = new Object();
@@ -101,6 +104,7 @@ public class LocalNetworkPlugin extends Plugin {
     private volatile String tlsFingerprint256 = "";
     private volatile String workspaceJson =
         "{\"notes\":[],\"notebooks\":[],\"tags\":[],\"history\":[],\"nextId\":1}";
+    private volatile boolean workspaceIsE2ee = false;
 
     private ExecutorService clientPool;
     private WifiManager.WifiLock wifiLock;
@@ -207,6 +211,7 @@ public class LocalNetworkPlugin extends Plugin {
                     this.sessions.clear();
                     if (initialWorkspace != null && !initialWorkspace.isEmpty()) {
                         this.workspaceJson = initialWorkspace;
+                        this.workspaceIsE2ee = detectE2eeWorkspace(initialWorkspace);
                         this.workspaceVersion.incrementAndGet();
                     }
                 } else {
@@ -222,6 +227,7 @@ public class LocalNetworkPlugin extends Plugin {
                     this.passwordHash = hash;
                     if (initialWorkspace != null && !initialWorkspace.isEmpty()) {
                         this.workspaceJson = initialWorkspace;
+                        this.workspaceIsE2ee = detectE2eeWorkspace(initialWorkspace);
                         this.workspaceVersion.incrementAndGet();
                     }
                     this.serverSocket = ss;
@@ -248,6 +254,7 @@ public class LocalNetworkPlugin extends Plugin {
                 this.passwordSalt = prevSalt;
                 this.passwordHash = prevHash;
                 this.workspaceJson = prevWorkspaceJson;
+                this.workspaceIsE2ee = detectE2eeWorkspace(prevWorkspaceJson);
                 this.workspaceVersion.set(prevVersion);
                 this.activePort = prevPort;
                 if (!prevRunning) {
@@ -319,11 +326,41 @@ public class LocalNetworkPlugin extends Plugin {
                 return;
             }
             this.workspaceJson = json;
+            this.workspaceIsE2ee = detectE2eeWorkspace(json);
             nextVersion = this.workspaceVersion.incrementAndGet();
         }
         JSObject ret = new JSObject();
         ret.put("ok", true);
         ret.put("version", nextVersion);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void pruneLanBlobs(PluginCall call) {
+        JSArray arr = call.getArray("activeBlobIds");
+        if (arr == null) {
+            call.reject("Missing activeBlobIds");
+            return;
+        }
+        Set<String> activeIds = new HashSet<>();
+        try {
+            List<Object> list = arr.toList();
+            for (Object item : list) {
+                if (item instanceof String) {
+                    String id = (String) item;
+                    if (id.matches("^[a-zA-Z0-9_-]{8,128}$")) {
+                        activeIds.add(id);
+                    }
+                }
+            }
+        } catch (JSONException e) {
+            call.reject("Invalid activeBlobIds array", e);
+            return;
+        }
+        int deleted = pruneLanBlobsInternal(activeIds);
+        JSObject ret = new JSObject();
+        ret.put("ok", true);
+        ret.put("deleted", deleted);
         call.resolve(ret);
     }
 
@@ -815,6 +852,37 @@ public class LocalNetworkPlugin extends Plugin {
         }
     }
 
+    private int pruneLanBlobsInternal(Set<String> activeIds) {
+        int deleted = 0;
+        long now = System.currentTimeMillis();
+        try {
+            File dir = new File(getContext().getCacheDir(), "inkpad_lan_blobs");
+            if (!dir.exists()) return 0;
+            File[] files = dir.listFiles();
+            if (files == null) return 0;
+            String dirCanon = dir.getCanonicalPath();
+            for (File f : files) {
+                if (!f.getCanonicalPath().startsWith(dirCanon + File.separator) || !f.isFile()) {
+                    continue;
+                }
+                String name = f.getName();
+                if (name.matches("^[a-zA-Z0-9_-]{8,128}$")) {
+                    if (!activeIds.contains(name) && now - f.lastModified() > LAN_BLOB_PRUNE_GRACE_MS) {
+                        if (f.delete()) {
+                            deleted += 1;
+                        }
+                    }
+                } else if (name.endsWith(".tmp")) {
+                    if (now - f.lastModified() > 10L * 60L * 1000L) {
+                        f.delete();
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return deleted;
+    }
+
     private void acceptLoop(ServerSocket ss) {
         while (running && !ss.isClosed()) {
             try {
@@ -966,24 +1034,18 @@ public class LocalNetworkPlugin extends Plugin {
                 }
 
                 if (contentLength > 0L) {
-                    int clInt = (int) contentLength;
-                    byte[] bodyBytes = new byte[clInt];
-                    int totalRead = 0;
-                    while (totalRead < clInt) {
-                        int read = in.read(bodyBytes, totalRead, clInt - totalRead);
-                        if (read == -1) break;
-                        totalRead += read;
-                    }
-                    body = new String(bodyBytes, 0, totalRead, StandardCharsets.UTF_8);
+                    body = readBodyUtf8(in, (int) contentLength);
                 }
 
                 if (method.equals("OPTIONS")) {
+                    body = "";
                     sendEmpty(out, 204, "No Content", keepAlive);
                     if (!keepAlive) break;
                     continue;
                 }
 
                 if (reqPath.equals("/api/lan/mode") && method.equals("GET")) {
+                    body = "";
                     pruneExpiredSessions();
                     boolean authed = authenticateRequest(headers) != null;
                     JSONObject obj = new JSONObject();
@@ -991,7 +1053,7 @@ public class LocalNetworkPlugin extends Plugin {
                     obj.put("serverRunning", true);
                     obj.put("httpsEnabled", true);
                     obj.put("certFingerprint", authed ? tlsFingerprint256 : "");
-                    obj.put("e2ee", isE2eeJsonString(workspaceJson));
+                    obj.put("e2ee", this.workspaceIsE2ee);
                     obj.put("port", activePort);
                     obj.put("hasPassword", true);
                     obj.put("envLocked", false);
@@ -1054,21 +1116,30 @@ public class LocalNetworkPlugin extends Plugin {
 
                     String token = createToken();
                     sessions.put(token, new SessionInfo(remoteIp, ua, clientId, now, now + TOKEN_TTL_MS));
+                    body = "";
 
-                    JSONObject res = new JSONObject();
-                    res.put("token", token);
-                    res.put("role", "CLIENT");
-                    res.put("workspace", new JSONObject(workspaceJson));
-                    res.put("version", workspaceVersion.get());
-                    res.put("httpsEnabled", true);
-                    res.put("certFingerprint", tlsFingerprint256);
-                    res.put("e2ee", isE2eeJsonString(workspaceJson));
-                    sendJson(out, 200, res.toString(), keepAlive);
+                    String wsSnapshot;
+                    int verSnapshot;
+                    boolean e2eeSnapshot;
+                    synchronized (stateLock) {
+                        wsSnapshot = this.workspaceJson;
+                        verSnapshot = this.workspaceVersion.get();
+                        e2eeSnapshot = this.workspaceIsE2ee;
+                    }
+                    String prefix = "{\"token\":" + JSONObject.quote(token)
+                        + ",\"role\":\"CLIENT\""
+                        + ",\"version\":" + verSnapshot
+                        + ",\"httpsEnabled\":true"
+                        + ",\"certFingerprint\":" + JSONObject.quote(tlsFingerprint256 != null ? tlsFingerprint256 : "")
+                        + ",\"e2ee\":" + (e2eeSnapshot ? "true" : "false")
+                        + ",\"workspace\":";
+                    sendJsonWithEmbeddedRawField(out, 200, prefix, wsSnapshot, "}", keepAlive);
                     if (!keepAlive) break;
                     continue;
                 }
 
                 if (reqPath.equals("/api/lan/logout") && method.equals("POST")) {
+                    body = "";
                     String token = extractBearerToken(headers);
                     if (token != null) sessions.remove(token);
                     sendJson(out, 200, "{\"ok\":true}", keepAlive);
@@ -1079,67 +1150,70 @@ public class LocalNetworkPlugin extends Plugin {
                 if (reqPath.equals("/api/lan/workspace")) {
                     String token = authenticateRequest(headers);
                     if (token == null) {
+                        body = "";
                         sendJson(out, 401, "{\"error\":\"Authentication required\"}", keepAlive);
                         if (!keepAlive) break;
                         continue;
                     }
                     if (method.equals("GET")) {
-                        JSONObject res = new JSONObject();
-                        res.put("workspace", new JSONObject(workspaceJson));
-                        res.put("version", workspaceVersion.get());
-                        sendJson(out, 200, res.toString(), keepAlive);
+                        body = "";
+                        String wsSnapshot;
+                        int verSnapshot;
+                        synchronized (stateLock) {
+                            wsSnapshot = this.workspaceJson;
+                            verSnapshot = this.workspaceVersion.get();
+                        }
+                        String prefix = "{\"version\":" + verSnapshot + ",\"workspace\":";
+                        sendJsonWithEmbeddedRawField(out, 200, prefix, wsSnapshot, "}", keepAlive);
                         if (!keepAlive) break;
                         continue;
                     }
                     if (method.equals("PUT")) {
-                        JSONObject reqObj;
-                        JSONObject wsObj;
-                        try {
-                            reqObj = new JSONObject(body.isEmpty() ? "{}" : body);
-                            wsObj = reqObj.has("workspace")
-                                ? reqObj.getJSONObject("workspace")
-                                : reqObj;
-                        } catch (JSONException je) {
+                        ParsedPutWorkspace parsedPut = parsePutWorkspaceRequest(body);
+                        body = "";
+                        if (!parsedPut.validJson) {
                             sendJson(out, 400, "{\"error\":\"Invalid JSON body\"}", keepAlive);
                             if (!keepAlive) break;
                             continue;
                         }
-                        boolean validPlain =
-                            wsObj.has("notes") && wsObj.has("notebooks") && wsObj.has("tags");
-                        if (!isE2eePayload(wsObj) && !validPlain) {
+                        if (!parsedPut.isE2ee && !parsedPut.validPlain) {
                             sendJson(out, 400, "{\"error\":\"Invalid workspace payload\"}", keepAlive);
                             if (!keepAlive) break;
                             continue;
                         }
-                        if (isE2eeJsonString(this.workspaceJson) && !isE2eePayload(wsObj)) {
+                        String updated = parsedPut.workspaceJson;
+                        boolean updatedIsE2ee = parsedPut.isE2ee;
+                        int conflictVersion = -1;
+                        String conflictWsJson = null;
+                        int nextV = 0;
+                        boolean rejectedPlainForE2ee = false;
+                        synchronized (stateLock) {
+                            if (this.workspaceIsE2ee && !updatedIsE2ee) {
+                                rejectedPlainForE2ee = true;
+                            } else {
+                                int currentVersion = this.workspaceVersion.get();
+                                if (!parsedPut.hasExpected || parsedPut.expectedVersion < 1 || parsedPut.expectedVersion != currentVersion) {
+                                    conflictVersion = currentVersion;
+                                    conflictWsJson = this.workspaceJson;
+                                }
+                                if (conflictVersion < 0) {
+                                    this.workspaceJson = updated;
+                                    this.workspaceIsE2ee = updatedIsE2ee;
+                                    nextV = this.workspaceVersion.incrementAndGet();
+                                }
+                            }
+                        }
+
+                        if (rejectedPlainForE2ee) {
                             sendJson(out, 400, "{\"error\":\"Encrypted E2EE workspace payload is required.\"}", keepAlive);
                             if (!keepAlive) break;
                             continue;
                         }
-                        String updated = wsObj.toString();
-                        int conflictVersion = -1;
-                        String conflictWsJson = null;
-                        int nextV = 0;
-                        synchronized (stateLock) {
-                            int currentVersion = this.workspaceVersion.get();
-                            boolean hasExpected = reqObj.has("expectedVersion") && !reqObj.isNull("expectedVersion");
-                            int expectedVersion = hasExpected ? reqObj.optInt("expectedVersion", -1) : -1;
-                            if (!hasExpected || expectedVersion < 1 || expectedVersion != currentVersion) {
-                                conflictVersion = currentVersion;
-                                conflictWsJson = this.workspaceJson;
-                            }
-                            if (conflictVersion < 0) {
-                                this.workspaceJson = updated;
-                                nextV = this.workspaceVersion.incrementAndGet();
-                            }
-                        }
 
                         if (conflictVersion >= 0) {
-                            JSONObject conflictRes = new JSONObject();
-                            conflictRes.put("error", "Workspace version conflict");
-                            conflictRes.put("version", conflictVersion);
-                            conflictRes.put("workspace", new JSONObject(conflictWsJson));
-                            sendJson(out, 409, conflictRes.toString(), keepAlive);
+                            String prefix = "{\"error\":\"Workspace version conflict\",\"version\":"
+                                + conflictVersion + ",\"workspace\":";
+                            sendJsonWithEmbeddedRawField(out, 409, prefix, conflictWsJson, "}", keepAlive);
                             if (!keepAlive) break;
                             continue;
                         }
@@ -1349,18 +1423,102 @@ public class LocalNetworkPlugin extends Plugin {
         out.flush();
     }
 
-    private void sendJson(OutputStream out, int code, String json, boolean keepAlive) throws IOException {
-        byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
-        String reason = code == 200 ? "OK"
-            : (code == 400 ? "Bad Request"
-            : (code == 401 ? "Unauthorized"
-            : (code == 404 ? "Not Found"
-            : (code == 409 ? "Conflict"
-            : (code == 413 ? "Payload Too Large"
-            : (code == 429 ? "Too Many Requests" : "Error"))))));
+    private String readBodyUtf8(InputStream in, int clInt) throws IOException {
+        byte[] bodyBytes = new byte[clInt];
+        int totalRead = 0;
+        while (totalRead < clInt) {
+            int read = in.read(bodyBytes, totalRead, clInt - totalRead);
+            if (read == -1) break;
+            totalRead += read;
+        }
+        return new String(bodyBytes, 0, totalRead, StandardCharsets.UTF_8);
+    }
+
+    private static String httpReason(int code) {
+        if (code == 200) return "OK";
+        if (code == 400) return "Bad Request";
+        if (code == 401) return "Unauthorized";
+        if (code == 404) return "Not Found";
+        if (code == 409) return "Conflict";
+        if (code == 413) return "Payload Too Large";
+        if (code == 429) return "Too Many Requests";
+        return "Error";
+    }
+
+    private static long utf8ByteLength(String s) {
+        if (s == null || s.isEmpty()) return 0L;
+        long len = 0L;
+        int n = s.length();
+        for (int i = 0; i < n; i++) {
+            char c = s.charAt(i);
+            if (c < 0x80) {
+                len += 1L;
+            } else if (c < 0x800) {
+                len += 2L;
+            } else if (Character.isSurrogate(c)) {
+                if (Character.isHighSurrogate(c) && i + 1 < n && Character.isLowSurrogate(s.charAt(i + 1))) {
+                    len += 4L;
+                    i++;
+                } else {
+                    len += 1L;
+                }
+            } else {
+                len += 3L;
+            }
+        }
+        return len;
+    }
+
+    private static void writeUtf8StringChunked(OutputStream out, String s) throws IOException {
+        if (s == null || s.isEmpty()) return;
+        int n = s.length();
+        final int charChunk = 16384;
+        for (int offset = 0; offset < n; ) {
+            int end = Math.min(n, offset + charChunk);
+            if (end < n && Character.isHighSurrogate(s.charAt(end - 1))) {
+                end -= 1;
+                if (end == offset) {
+                    end = Math.min(n, offset + 2);
+                }
+            }
+            byte[] chunk = s.substring(offset, end).getBytes(StandardCharsets.UTF_8);
+            out.write(chunk);
+            offset = end;
+        }
+    }
+
+    private void sendJsonWithEmbeddedRawField(
+        OutputStream out,
+        int code,
+        String prefix,
+        String rawJsonField,
+        String suffix,
+        boolean keepAlive
+    ) throws IOException {
+        byte[] prefixBytes = prefix.getBytes(StandardCharsets.UTF_8);
+        byte[] suffixBytes = suffix.getBytes(StandardCharsets.UTF_8);
+        String safeRaw = (rawJsonField != null && !rawJsonField.isEmpty()) ? rawJsonField : "null";
+        long totalLen = prefixBytes.length + utf8ByteLength(safeRaw) + suffixBytes.length;
         String conn = keepAlive ? "keep-alive\r\nKeep-Alive: timeout=5, max=100" : "close";
         String header =
-            "HTTP/1.1 " + code + " " + reason + "\r\n"
+            "HTTP/1.1 " + code + " " + httpReason(code) + "\r\n"
+                + "Content-Type: application/json; charset=utf-8\r\n"
+                + "Content-Length: " + totalLen + "\r\n"
+                + "Cache-Control: no-store\r\n"
+                + "X-Content-Type-Options: nosniff\r\n"
+                + "Connection: " + conn + "\r\n\r\n";
+        out.write(header.getBytes(StandardCharsets.ISO_8859_1));
+        out.write(prefixBytes);
+        writeUtf8StringChunked(out, safeRaw);
+        out.write(suffixBytes);
+        out.flush();
+    }
+
+    private void sendJson(OutputStream out, int code, String json, boolean keepAlive) throws IOException {
+        byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
+        String conn = keepAlive ? "keep-alive\r\nKeep-Alive: timeout=5, max=100" : "close";
+        String header =
+            "HTTP/1.1 " + code + " " + httpReason(code) + "\r\n"
                 + "Content-Type: application/json; charset=utf-8\r\n"
                 + "Content-Length: " + bytes.length + "\r\n"
                 + "Cache-Control: no-store\r\n"
@@ -1459,25 +1617,290 @@ public class LocalNetworkPlugin extends Plugin {
         }
     }
 
-    private boolean isE2eePayload(JSONObject wsObj) {
-        if (wsObj == null) return false;
-        return wsObj.optBoolean("e2ee", false)
-            && wsObj.optInt("v", 0) == 1
-            && "AES-256-GCM".equals(wsObj.optString("alg", ""))
-            && "PBKDF2-SHA256".equals(wsObj.optString("kdf", ""))
-            && wsObj.optInt("iterations", 0) >= 10000
-            && !wsObj.optString("salt", "").isEmpty()
-            && !wsObj.optString("iv", "").isEmpty()
-            && !wsObj.optString("ciphertext", "").isEmpty();
+    private static class ParsedPutWorkspace {
+        boolean validJson = false;
+        boolean hasExpected = false;
+        int expectedVersion = -1;
+        boolean isE2ee = false;
+        boolean validPlain = false;
+        String workspaceJson = "";
     }
 
-    private boolean isE2eeJsonString(String json) {
-        if (json == null || json.isEmpty()) return false;
-        try {
-            return isE2eePayload(new JSONObject(json));
-        } catch (Exception ignored) {
-            return false;
+    private static int skipJsonWs(String s, int pos, int end) {
+        while (pos < end) {
+            char c = s.charAt(pos);
+            if (c != ' ' && c != '\t' && c != '\r' && c != '\n') break;
+            pos++;
         }
+        return pos;
+    }
+
+    private static int findJsonStringEnd(String s, int quoteStart, int end) {
+        if (quoteStart >= end || s.charAt(quoteStart) != '"') return -1;
+        int i = quoteStart + 1;
+        while (i < end) {
+            char c = s.charAt(i);
+            if (c == '\\') {
+                i += 2;
+                continue;
+            }
+            if (c == '"') {
+                return i + 1;
+            }
+            i++;
+        }
+        return -1;
+    }
+
+    private static int skipJsonValue(String s, int pos, int end) {
+        pos = skipJsonWs(s, pos, end);
+        if (pos >= end) return -1;
+        char ch = s.charAt(pos);
+        if (ch == '"') {
+            return findJsonStringEnd(s, pos, end);
+        }
+        if (ch == '{' || ch == '[') {
+            int depth = 0;
+            boolean inStr = false;
+            for (int i = pos; i < end; i++) {
+                char c = s.charAt(i);
+                if (inStr) {
+                    if (c == '\\') {
+                        i++;
+                    } else if (c == '"') {
+                        inStr = false;
+                    }
+                } else {
+                    if (c == '"') {
+                        inStr = true;
+                    } else if (c == '{' || c == '[') {
+                        depth++;
+                    } else if (c == '}' || c == ']') {
+                        depth--;
+                        if (depth == 0) return i + 1;
+                    }
+                }
+            }
+            return -1;
+        }
+        int start = pos;
+        while (pos < end) {
+            char c = s.charAt(pos);
+            if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == ',' || c == '}' || c == ']') {
+                break;
+            }
+            pos++;
+        }
+        return pos > start ? pos : -1;
+    }
+
+    private static String decodeSmallJsonString(String s, int quoteStart, int quoteEnd) {
+        if (quoteEnd - quoteStart < 2 || quoteEnd - quoteStart > 128) return null;
+        if (s.indexOf('\\', quoteStart + 1) < 0 || s.indexOf('\\', quoteStart + 1) >= quoteEnd) {
+            return s.substring(quoteStart + 1, quoteEnd - 1);
+        }
+        try {
+            return new JSONObject("{\"k\":" + s.substring(quoteStart, quoteEnd) + "}").getString("k");
+        } catch (JSONException e) {
+            return null;
+        }
+    }
+
+    private static void inspectWorkspaceObjectRange(
+        String s,
+        int objStart,
+        int objEnd,
+        ParsedPutWorkspace result
+    ) {
+        if (objStart < 0 || objEnd <= objStart + 1 || s.charAt(objStart) != '{' || s.charAt(objEnd - 1) != '}') {
+            result.validJson = false;
+            return;
+        }
+        boolean hasNotes = false;
+        boolean hasNotebooks = false;
+        boolean hasTags = false;
+        boolean e2eeFlag = false;
+        boolean vOk = false;
+        boolean algOk = false;
+        boolean kdfOk = false;
+        boolean iterOk = false;
+        boolean hasSalt = false;
+        boolean hasIv = false;
+        boolean hasCiphertext = false;
+
+        int innerEnd = objEnd - 1;
+        int pos = skipJsonWs(s, objStart + 1, innerEnd);
+        if (pos < innerEnd) {
+            while (pos < innerEnd) {
+                pos = skipJsonWs(s, pos, innerEnd);
+                if (pos >= innerEnd || s.charAt(pos) != '"') {
+                    result.validJson = false;
+                    return;
+                }
+                int keyEnd = findJsonStringEnd(s, pos, innerEnd);
+                if (keyEnd < 0) {
+                    result.validJson = false;
+                    return;
+                }
+                String key = decodeSmallJsonString(s, pos, keyEnd);
+                pos = skipJsonWs(s, keyEnd, innerEnd);
+                if (pos >= innerEnd || s.charAt(pos) != ':') {
+                    result.validJson = false;
+                    return;
+                }
+                int valStart = skipJsonWs(s, pos + 1, innerEnd);
+                int valEnd = skipJsonValue(s, valStart, innerEnd);
+                if (valEnd < 0) {
+                    result.validJson = false;
+                    return;
+                }
+
+                if ("notes".equals(key)) {
+                    hasNotes = valStart < valEnd && s.charAt(valStart) == '[';
+                } else if ("notebooks".equals(key)) {
+                    hasNotebooks = valStart < valEnd && s.charAt(valStart) == '[';
+                } else if ("tags".equals(key)) {
+                    hasTags = valStart < valEnd && s.charAt(valStart) == '[';
+                } else if ("e2ee".equals(key)) {
+                    e2eeFlag = valEnd - valStart == 4 && s.regionMatches(valStart, "true", 0, 4);
+                } else if ("v".equals(key)) {
+                    vOk = valEnd - valStart == 1 && s.charAt(valStart) == '1';
+                } else if ("alg".equals(key)) {
+                    String alg = s.charAt(valStart) == '"' ? decodeSmallJsonString(s, valStart, valEnd) : null;
+                    algOk = "AES-256-GCM".equals(alg);
+                } else if ("kdf".equals(key)) {
+                    String kdf = s.charAt(valStart) == '"' ? decodeSmallJsonString(s, valStart, valEnd) : null;
+                    kdfOk = "PBKDF2-SHA256".equals(kdf);
+                } else if ("iterations".equals(key)) {
+                    if (valEnd - valStart <= 16) {
+                        try {
+                            iterOk = Integer.parseInt(s.substring(valStart, valEnd)) >= 10000;
+                        } catch (NumberFormatException ignored) {
+                            iterOk = false;
+                        }
+                    }
+                } else if ("salt".equals(key)) {
+                    hasSalt = s.charAt(valStart) == '"' && valEnd - valStart > 2;
+                } else if ("iv".equals(key)) {
+                    hasIv = s.charAt(valStart) == '"' && valEnd - valStart > 2;
+                } else if ("ciphertext".equals(key)) {
+                    hasCiphertext = s.charAt(valStart) == '"' && valEnd - valStart > 2;
+                }
+
+                pos = skipJsonWs(s, valEnd, innerEnd);
+                if (pos < innerEnd) {
+                    if (s.charAt(pos) != ',') {
+                        result.validJson = false;
+                        return;
+                    }
+                    pos++;
+                }
+            }
+        }
+        result.validJson = true;
+        result.validPlain = hasNotes && hasNotebooks && hasTags;
+        result.isE2ee = e2eeFlag && vOk && algOk && kdfOk && iterOk && hasSalt && hasIv && hasCiphertext;
+    }
+
+    private ParsedPutWorkspace parsePutWorkspaceRequest(String body) {
+        ParsedPutWorkspace res = new ParsedPutWorkspace();
+        if (body == null || body.isEmpty()) {
+            res.validJson = true;
+            return res;
+        }
+        int len = body.length();
+        int rootStart = skipJsonWs(body, 0, len);
+        int rootEnd = skipJsonValue(body, rootStart, len);
+        if (rootStart < 0 || rootEnd < 0 || body.charAt(rootStart) != '{' || skipJsonWs(body, rootEnd, len) != len) {
+            res.validJson = false;
+            return res;
+        }
+
+        boolean hasWorkspaceKey = false;
+        int wsStart = -1;
+        int wsEnd = -1;
+
+        int innerEnd = rootEnd - 1;
+        int pos = skipJsonWs(body, rootStart + 1, innerEnd);
+        while (pos < innerEnd) {
+            pos = skipJsonWs(body, pos, innerEnd);
+            if (pos >= innerEnd || body.charAt(pos) != '"') {
+                res.validJson = false;
+                return res;
+            }
+            int keyEnd = findJsonStringEnd(body, pos, innerEnd);
+            if (keyEnd < 0) {
+                res.validJson = false;
+                return res;
+            }
+            String key = decodeSmallJsonString(body, pos, keyEnd);
+            pos = skipJsonWs(body, keyEnd, innerEnd);
+            if (pos >= innerEnd || body.charAt(pos) != ':') {
+                res.validJson = false;
+                return res;
+            }
+            int valStart = skipJsonWs(body, pos + 1, innerEnd);
+            int valEnd = skipJsonValue(body, valStart, innerEnd);
+            if (valEnd < 0) {
+                res.validJson = false;
+                return res;
+            }
+
+            if ("expectedVersion".equals(key)) {
+                if (valEnd - valStart <= 16) {
+                    String numStr = body.substring(valStart, valEnd);
+                    if (!"null".equals(numStr)) {
+                        res.hasExpected = true;
+                        try {
+                            res.expectedVersion = Integer.parseInt(numStr);
+                        } catch (NumberFormatException ignored) {
+                            res.expectedVersion = -1;
+                        }
+                    }
+                }
+            } else if ("workspace".equals(key)) {
+                hasWorkspaceKey = true;
+                if (valStart < valEnd && body.charAt(valStart) == '{') {
+                    wsStart = valStart;
+                    wsEnd = valEnd;
+                } else {
+                    res.validJson = false;
+                    return res;
+                }
+            }
+
+            pos = skipJsonWs(body, valEnd, innerEnd);
+            if (pos < innerEnd) {
+                if (body.charAt(pos) != ',') {
+                    res.validJson = false;
+                    return res;
+                }
+                pos++;
+            }
+        }
+
+        if (!hasWorkspaceKey) {
+            wsStart = rootStart;
+            wsEnd = rootEnd;
+        }
+        inspectWorkspaceObjectRange(body, wsStart, wsEnd, res);
+        if (res.validJson) {
+            res.workspaceJson = (wsStart == 0 && wsEnd == len)
+                ? body
+                : body.substring(wsStart, wsEnd);
+        }
+        return res;
+    }
+
+    private boolean detectE2eeWorkspace(String json) {
+        if (json == null || json.isEmpty()) return false;
+        int len = json.length();
+        int rootStart = skipJsonWs(json, 0, len);
+        int rootEnd = skipJsonValue(json, rootStart, len);
+        if (rootStart < 0 || rootEnd < 0 || json.charAt(rootStart) != '{') return false;
+        ParsedPutWorkspace inspected = new ParsedPutWorkspace();
+        inspectWorkspaceObjectRange(json, rootStart, rootEnd, inspected);
+        return inspected.validJson && inspected.isE2ee;
     }
 
     private SSLContext getOrCreateTlsContext() throws Exception {
@@ -1713,7 +2136,7 @@ public class LocalNetworkPlugin extends Plugin {
         ret.put("serverRunning", running);
         ret.put("httpsEnabled", true);
         ret.put("certFingerprint", running ? tlsFingerprint256 : "");
-        ret.put("e2ee", isE2eeJsonString(workspaceJson));
+        ret.put("e2ee", this.workspaceIsE2ee);
         ret.put("port", activePort);
         ret.put("hasPassword", passwordHash != null);
         ret.put("envLocked", false);

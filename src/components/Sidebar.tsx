@@ -90,7 +90,7 @@ export function Sidebar({ mobileOpen, onCloseMobile, onNavigate }: SidebarProps)
   };
 
   const navContent = (
-    <div className="flex h-full flex-col bg-white dark:bg-[#18132B] border-r border-[#E0D7F4] dark:border-[#362F4A] text-[#1C1833] dark:text-[#F0EBF9]">
+    <div className="safe-sidebar flex h-full flex-col bg-white dark:bg-[#18132B] border-r border-[#E0D7F4] dark:border-[#362F4A] text-[#1C1833] dark:text-[#F0EBF9]">
       <div className="flex items-center justify-between px-5 py-5 border-b border-[#E0D7F4] dark:border-[#362F4A]">
         <div className="flex items-center gap-3 min-w-0">
           <img
