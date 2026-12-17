@@ -1,0 +1,40 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --ls-accent: #7C4DFF;
+    --ls-primary: #673AB7;
+    --ls-bg-light: #F8F6FC;
+    --ls-surface-light: #FFFFFF;
+    --ls-surface-container-light: #F3EEF9;
+    --ls-text-light: #1C1833;
+    --ls-muted-light: #4A4458;
+    --ls-border-light: #E0D7F4;
+  }
+
+  .dark {
+    --ls-bg-dark: #0F0C1B;
+    --ls-surface-dark: #18132B;
+    --ls-surface-container-dark: #1E1835;
+    --ls-text-dark: #F0EBF9;
+    --ls-muted-dark: #C8C0DD;
+    --ls-border-dark: #362F4A;
+  }
+
+  html {
+    font-family: 'DM Sans', system-ui, -apple-system, sans-serif;
+  }
+
+  h1, h2, h3, .font-display {
+    font-family: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+  }
+
+  code, pre, .font-mono {
+    font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
